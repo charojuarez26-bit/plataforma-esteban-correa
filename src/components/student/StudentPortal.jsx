@@ -57,7 +57,7 @@ import {
   Tooltip, 
   ResponsiveContainer 
 } from 'recharts';
-import { dataService, isExerciseLogCompleted, parseSessionFeedback, getDifficultyBadgeConfig } from '../../services/dataService';
+import { dataService, isExerciseLogCompleted, parseSessionFeedback, parseSessionMeta, getDifficultyBadgeConfig } from '../../services/dataService';
 import {
   groupExercisesBySuperset,
   parseOptionalWeight,
@@ -82,14 +82,27 @@ import CoachProfileModal from './CoachProfileModal';
 import MedicalRecordModal from '../medical/MedicalRecordModal';
 import MedicalRecordViewOnly from '../medical/MedicalRecordViewOnly';
 
+// Parsea YYYY-MM-DD en horario local (evita desfasaje de 1 día en zonas horarias UTC-3)
+function parseLocalStartDate(dateStr) {
+  if (!dateStr) return null;
+  const isoDay = String(dateStr).split('T')[0];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoDay)) {
+    const [y, m, d] = isoDay.split('-').map(Number);
+    return new Date(y, m - 1, d, 0, 0, 0, 0);
+  }
+  const parsed = new Date(dateStr);
+  if (isNaN(parsed.getTime())) return null;
+  return new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 0, 0, 0, 0);
+}
+
 // Función para calcular la semana activa del alumno según la fecha de inicio de su rutina
 function calculateCurrentWeekNumber(startDateStr, totalWeeks = 1) {
   if (!startDateStr || totalWeeks <= 1) return 1;
   try {
-    const start = new Date(startDateStr);
-    const today = new Date();
-    start.setHours(0, 0, 0, 0);
-    today.setHours(0, 0, 0, 0);
+    const start = parseLocalStartDate(startDateStr);
+    if (!start) return 1;
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
     const diffTime = today.getTime() - start.getTime();
     if (diffTime < 0) return 1;
     const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
@@ -97,6 +110,67 @@ function calculateCurrentWeekNumber(startDateStr, totalWeeks = 1) {
     return Math.min(Math.max(1, week), totalWeeks);
   } catch {
     return 1;
+  }
+}
+
+function normalizeMatchText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+function getLocalDateKey(dateInput) {
+  if (!dateInput) return '';
+  if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+    return dateInput.trim();
+  }
+  const d = new Date(dateInput);
+  if (isNaN(d.getTime())) return String(dateInput).split('T')[0];
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getCurrentCalendarWeekRange(refDate = new Date()) {
+  const d = new Date(refDate);
+  const day = d.getDay(); // 0=Dom, 1=Lun..6=Sáb
+  const diffToMonday = d.getDate() - day + (day === 0 ? -6 : 1);
+  const monday = new Date(d.getFullYear(), d.getMonth(), diffToMonday, 0, 0, 0, 0);
+  const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6, 23, 59, 59, 999);
+  return { startMs: monday.getTime(), endMs: sunday.getTime() };
+}
+
+function inferWeekNumberFromDate(dateInput, startDateStr, totalWeeks = 1) {
+  if (!dateInput || !startDateStr || totalWeeks <= 1) return 1;
+  try {
+    const start = parseLocalStartDate(startDateStr);
+    const targetRaw = new Date(dateInput);
+    if (!start || isNaN(targetRaw.getTime())) return null;
+    const targetDay = new Date(targetRaw.getFullYear(), targetRaw.getMonth(), targetRaw.getDate(), 0, 0, 0, 0);
+    const diffDays = Math.floor((targetDay.getTime() - start.getTime()) / (1000 * 60 * 60 * 24));
+    if (diffDays < 0) return null;
+    const week = Math.floor(diffDays / 7) + 1;
+    return week >= 1 && week <= totalWeeks ? week : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatSessionCompletedDate(dateInput) {
+  if (!dateInput) return '';
+  try {
+    const d = new Date(dateInput);
+    if (isNaN(d.getTime())) return String(dateInput).split('T')[0];
+    return d.toLocaleDateString('es-AR', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric'
+    });
+  } catch {
+    return String(dateInput).split('T')[0];
   }
 }
 
@@ -154,6 +228,7 @@ export default function StudentPortal({ student, onLogout }) {
   const [dropSets, setDropSets] = useState({}); // { [`${exKey}-${sIdx}`]: [{ id, peso, reps }] }
   const [trainingSessions, setTrainingSessions] = useState([]);
   const [studentSessionLogs, setStudentSessionLogs] = useState([]);
+  const [hasLoadedSessionLogs, setHasLoadedSessionLogs] = useState(false);
   const [selectedExerciseForModal, setSelectedExerciseForModal] = useState(null);
 
   // Ficha Médica y de Salud
@@ -470,6 +545,8 @@ export default function StudentPortal({ student, onLogout }) {
       setStudentSessionLogs(sLogs || []);
     } catch (errLogs) {
       console.warn('Error cargando historial de sesiones del alumno:', errLogs);
+    } finally {
+      setHasLoadedSessionLogs(true);
     }
 
     // Cargar ficha médica directamente desde Supabase sin confiar en flags ficticios
@@ -759,16 +836,273 @@ export default function StudentPortal({ student, onLogout }) {
     ? `workout_active_session_${activeStudentId}_${activeRoutineId}`
     : null;
 
+  // Semana actual en curso del ciclo de la rutina
+  const currentActiveWeek = useMemo(
+    () => calculateCurrentWeekNumber(startDate, totalWeeks),
+    [startDate, totalWeeks]
+  );
+
+  // b) El alumno está visualizando una semana anterior a la semana actual en curso
+  const isPastWeek = totalWeeks > 1 && selectedWeek < currentActiveWeek;
+
+  // Identificador único y estable por ejercicio (evita colisiones si item.id falta o se repite)
+  const getExerciseKey = (item, itemIdx) =>
+    item?.id ? String(item.id) : `ex-${itemIdx}-${item?.exercise_id || item?.exercise?.id || itemIdx}`;
+
+  // Al seleccionar un día o navegar por las semanas de la rutina, consultar session_logs en Supabase
+  // para verificar en tiempo real si ese día de esa semana ya fue finalizado por el alumno.
+  useEffect(() => {
+    if (!activeStudentId || activeSection !== 'routine') return;
+    let isCancelled = false;
+
+    const refreshSessionLogs = async () => {
+      try {
+        const freshLogs = await dataService.getClientSessionLogs(activeStudentId);
+        if (!isCancelled && Array.isArray(freshLogs)) {
+          setStudentSessionLogs(freshLogs);
+        }
+      } catch (err) {
+        console.warn('[StudentPortal] Error verificando session_logs del día/semana:', err);
+      } finally {
+        if (!isCancelled) {
+          setHasLoadedSessionLogs(true);
+        }
+      }
+    };
+
+    refreshSessionLogs();
+    return () => {
+      isCancelled = true;
+    };
+  }, [activeStudentId, activeSection, selectedWeek, selectedDayIndex]);
+
+  // Busca en session_logs si un día específico de una semana específica ya fue finalizado
+  const findCompletedSessionForDay = useCallback((dia, dayIndex, targetWeek) => {
+    if (!dia || !Array.isArray(studentSessionLogs) || studentSessionLogs.length === 0) {
+      return null;
+    }
+
+    const weekDaysList = totalWeeks > 1
+      ? (routine?.dias || []).filter(d => (d.week_number || 1) === targetWeek)
+      : (routine?.dias || []);
+    const activeWeekDays = weekDaysList.length > 0 ? weekDaysList : (routine?.dias || []);
+
+    const dayId = dia.id ? String(dia.id) : null;
+    const fallbackDayId = `dia-${dayIndex + 1}`;
+    const dayNameNorm = normalizeMatchText(dia.dia || `Día ${dayIndex + 1}`);
+    const dayLabelNorm = normalizeMatchText(`Día ${dayIndex + 1}`);
+    const dayWeekRaw = dia.dia_semana || (dia.dia?.includes('(') ? dia.dia.split('(')[1].split(')')[0] : dia.dia?.split(':')[0]) || '';
+    const dayWeekNorm = normalizeMatchText(dayWeekRaw);
+
+    const matchesDayLabel = (rawLabel) => {
+      const norm = normalizeMatchText(rawLabel);
+      if (!norm) return false;
+      return (
+        norm === normalizeMatchText(dayId) ||
+        norm === normalizeMatchText(fallbackDayId) ||
+        norm === dayNameNorm ||
+        norm === dayLabelNorm ||
+        (dayWeekNorm && norm === dayWeekNorm) ||
+        (dayNameNorm && norm.includes(dayNameNorm)) ||
+        (dayLabelNorm && norm.includes(dayLabelNorm))
+      );
+    };
+
+    const currentWeekRange = totalWeeks <= 1 ? getCurrentCalendarWeekRange() : null;
+
+    // Precalcular set de nombres de ejercicios para emparejamiento legado si faltan columnas de día
+    const dayExerciseSets = activeWeekDays.map((d) => new Set(
+      (d?.ejercicios || [])
+        .map(ex => normalizeMatchText(ex?.exercise?.nombre || ex?.nombre))
+        .filter(Boolean)
+    ));
+    const thisDayExSet = dayExerciseSets[dayIndex] || new Set();
+
+    for (const sess of studentSessionLogs) {
+      if (!sess || !sess.fecha) continue;
+      const meta = parseSessionMeta(sess);
+
+      // 1. Si el log pertenece explícitamente a otra rutina, omitir
+      if (meta.routineId && activeRoutineId && String(meta.routineId) !== String(activeRoutineId)) {
+        continue;
+      }
+
+      // 2. Filtrar por semana
+      if (totalWeeks > 1) {
+        let sessWeek = meta.weekNumber;
+        // En registros legados sin metadatos de día/rutina, week_number=1 puede ser el DEFAULT de la BD:
+        // inferir semana real a partir de fecha vs startDate cuando esté disponible
+        if ((!meta.hasExplicitMeta && (!sessWeek || sessWeek === 1)) && startDate) {
+          const inferred = inferWeekNumberFromDate(sess.fecha, startDate, totalWeeks);
+          if (inferred !== null) {
+            sessWeek = inferred;
+          }
+        }
+        if ((sessWeek || 1) !== targetWeek) {
+          continue;
+        }
+      } else {
+        // Rutina semanal (1 semana): una sesión bloquea su día dentro de la semana calendario actual (Lun-Dom)
+        const sessMs = new Date(sess.fecha).getTime();
+        if (isNaN(sessMs) || sessMs < currentWeekRange.startMs || sessMs > currentWeekRange.endMs) {
+          continue;
+        }
+      }
+
+      // 3. Emparejamiento exacto (Nivel 1: columnas o [Meta:...] explícitos)
+      if (meta.routineDayId) {
+        if (meta.routineDayId === dayId || meta.routineDayId === fallbackDayId) {
+          return sess;
+        }
+        continue;
+      }
+
+      if (meta.dayName) {
+        if (matchesDayLabel(meta.dayName)) {
+          return sess;
+        }
+        continue;
+      }
+
+      // 4. Emparejamiento legado (Nivel 2: para sesiones anteriores a la migración de metadatos)
+      const sessDateKey = getLocalDateKey(sess.fecha);
+      const sameDateTrainingLogs = (trainingSessions || []).filter((ts) => {
+        if (!ts || (ts.completada === false)) return false;
+        if (totalWeeks > 1 && ts.week_number && Number(ts.week_number) !== targetWeek) return false;
+        return getLocalDateKey(ts.fecha || ts.created_at) === sessDateKey;
+      });
+
+      if (sameDateTrainingLogs.length > 0) {
+        const matchedTs = sameDateTrainingLogs.some((ts) => {
+          if (ts.routine_day_id && (ts.routine_day_id === dayId || ts.routine_day_id === fallbackDayId)) {
+            return true;
+          }
+          return matchesDayLabel(ts.nombre_dia || ts.dia_rutina);
+        });
+        if (matchedTs) {
+          return sess;
+        }
+        // Si en esa fecha hay training_sessions para OTRO día explícito, no asignar a este día
+        const belongsToOtherDay = sameDateTrainingLogs.some((ts) =>
+          Boolean(ts.routine_day_id || ts.nombre_dia || ts.dia_rutina)
+        );
+        if (belongsToOtherDay) {
+          continue;
+        }
+      }
+
+      // Respaldo final legado: superposición de nombres de ejercicios con los días de esa semana
+      const loggedExNames = Array.from(new Set(
+        normalizeSessionExerciseLogs(sess.session_exercise_logs || [])
+          .map(l => normalizeMatchText(l.exercise_name))
+          .filter(Boolean)
+      ));
+
+      if (loggedExNames.length > 0 && thisDayExSet.size > 0) {
+        const scores = dayExerciseSets.map((exSet) => {
+          if (exSet.size === 0) return 0;
+          const hits = loggedExNames.filter(name => exSet.has(name)).length;
+          return hits / loggedExNames.length;
+        });
+        const thisScore = scores[dayIndex] || 0;
+        const maxScore = Math.max(...scores);
+        const bestCount = scores.filter(s => s === maxScore && s > 0).length;
+        if (thisScore >= 0.6 && thisScore === maxScore && bestCount === 1) {
+          return sess;
+        }
+      }
+    }
+
+    return null;
+  }, [studentSessionLogs, trainingSessions, routine, totalWeeks, activeRoutineId, startDate]);
+
+  // a) Existe un registro finalizado en session_logs para este día y semana
+  const matchedSessionLog = useMemo(() => {
+    if (!currentDay) return null;
+    return findCompletedSessionForDay(currentDay, selectedDayIndex, selectedWeek);
+  }, [currentDay, selectedDayIndex, selectedWeek, findCompletedSessionForDay]);
+
+  const isSessionCompleted = Boolean(matchedSessionLog);
+
+  // Modo Solo Lectura estricto: sesión ya finalizada en session_logs O semana anterior a la actual
+  const isReadOnly = isSessionCompleted || isPastWeek;
+
+  // Normalizar los session_exercise_logs de la sesión finalizada para mostrar datos reales y "No realizado"
+  const normalizedMatchedSessionLogs = useMemo(() => {
+    if (!matchedSessionLog?.session_exercise_logs) return [];
+    return normalizeSessionExerciseLogs(matchedSessionLog.session_exercise_logs);
+  }, [matchedSessionLog]);
+
+  const readOnlyExerciseDataByKey = useMemo(() => {
+    if (!matchedSessionLog || !currentDay?.ejercicios) return null;
+
+    const queueByName = new Map();
+    normalizedMatchedSessionLogs.forEach((row) => {
+      const key = normalizeMatchText(row.exercise_name);
+      if (!key) return;
+      if (!queueByName.has(key)) queueByName.set(key, []);
+      queueByName.get(key).push(row);
+    });
+
+    const result = {};
+    (currentDay.ejercicios || []).forEach((item, itemIdx) => {
+      const exKey = getExerciseKey(item, itemIdx);
+      const totalSets = Math.max(1, parseInt(item.series, 10) || 1);
+      const exNameNorm = normalizeMatchText(item.exercise?.nombre || item.nombre);
+      const availableRows = queueByName.get(exNameNorm) || [];
+      const consumedRows = availableRows.splice(0, totalSets);
+      const completedRows = consumedRows.filter(isExerciseLogCompleted);
+
+      const setsByIdx = {};
+      consumedRows.forEach((row, idx) => {
+        const targetIdx = (
+          typeof row.set_number === 'number' &&
+          row.set_number >= 1 &&
+          row.set_number <= totalSets &&
+          !setsByIdx[row.set_number - 1]
+        ) ? (row.set_number - 1) : idx;
+        setsByIdx[targetIdx] = row;
+      });
+
+      const savedIntensity = completedRows.find(r => r.actual_intensity)?.actual_intensity || '';
+
+      result[exKey] = {
+        isExerciseDone: completedRows.length > 0,
+        completedSetsCount: completedRows.length,
+        totalSets,
+        setsByIdx,
+        actualIntensity: savedIntensity
+      };
+    });
+
+    return result;
+  }, [matchedSessionLog, normalizedMatchedSessionLogs, currentDay]);
+
+  // Cerrar modales de finalización automáticamente si la vista entra en Modo Solo Lectura
+  useEffect(() => {
+    if (isReadOnly) {
+      setShowFinishConfirmModal(false);
+      setShowIncompleteWarningModal(false);
+    }
+  }, [isReadOnly]);
+
   useEffect(() => {
     if (routine) {
-      // Si existe un borrador de entrenamiento activo sin finalizar, restaurar semana y día automáticamente
+      const totWeeks = routine.total_weeks || 1;
+      const activeW = (totWeeks > 1 && startDate)
+        ? calculateCurrentWeekNumber(startDate, totWeeks)
+        : 1;
+
+      // Si existe un borrador de entrenamiento activo sin finalizar (y NO pertenece a una semana pasada), restaurar semana y día
       if (activeSessionResumeKey && !restoredActiveSessionRef.current) {
         restoredActiveSessionRef.current = true;
         try {
           const raw = localStorage.getItem(activeSessionResumeKey);
           if (raw) {
             const parsed = JSON.parse(raw);
-            if (parsed?.draftKey && localStorage.getItem(parsed.draftKey)) {
+            const draftWeek = typeof parsed?.selectedWeek === 'number' ? parsed.selectedWeek : 1;
+            const isDraftFromPastWeek = totWeeks > 1 && draftWeek < activeW;
+            if (!isDraftFromPastWeek && parsed?.draftKey && localStorage.getItem(parsed.draftKey)) {
               if (typeof parsed.selectedWeek === 'number' && parsed.selectedWeek >= 1) {
                 setSelectedWeek(parsed.selectedWeek);
               }
@@ -782,19 +1116,32 @@ export default function StudentPortal({ student, onLogout }) {
         } catch {}
       }
 
-      const totWeeks = routine.total_weeks || 1;
-      if (totWeeks > 1 && startDate) {
-        const activeW = calculateCurrentWeekNumber(startDate, totWeeks);
-        setSelectedWeek(activeW);
-      } else {
-        setSelectedWeek(1);
-      }
+      setSelectedWeek(activeW);
     }
   }, [routine, startDate, activeSessionResumeKey]);
 
   // Restaurar borrador desde localStorage al montar o al cambiar de día/semana
+  // REGLA ESTRICTA: cuando isReadOnly === true, NO leer ni escribir borradores en localStorage
   useEffect(() => {
-    if (!workoutDraftKey) return;
+    if (!workoutDraftKey || !hasLoadedSessionLogs) return;
+
+    if (isReadOnly) {
+      loadedDraftKeyRef.current = null;
+      setCompletedSets({});
+      setExerciseLogs({});
+      setDropSets({});
+      setSessionComments('');
+      setSessionDifficulty('');
+      workoutStateRef.current = {
+        completedSets: {},
+        exerciseLogs: {},
+        dropSets: {},
+        sessionComments: '',
+        sessionDifficulty: ''
+      };
+      return;
+    }
+
     if (loadedDraftKeyRef.current === workoutDraftKey) return;
 
     try {
@@ -849,62 +1196,11 @@ export default function StudentPortal({ student, onLogout }) {
     }
 
     loadedDraftKeyRef.current = workoutDraftKey;
-  }, [workoutDraftKey]);
-
-  // Regla de Negocio: Bucle Semanal o Microciclo.
-  // La rutina asignada y sus días NUNCA mutan su estado a completada=true en la tabla de rutinas.
-  // El bloqueo es un estado computado dinámicamente según los logs de training_sessions de HOY.
-  const isDayCompletedToday = (dia, index) => {
-    if (!dia) return false;
-    const dayId = dia.id || `dia-${index + 1}`;
-    const dayName = (dia.dia || `Día ${index + 1}`).toLowerCase().trim();
-    const dayLabel = `día ${index + 1}`;
-    const dayWeek = (dia.dia_semana || (dia.dia?.includes('(') ? dia.dia.split('(')[1].split(')')[0] : dia.dia?.split(':')[0]) || '').toLowerCase().trim();
-
-    return (entrenamientosDeHoy || []).some(log => {
-      // Filtrar por semana si el log tiene week_number y la rutina es multi-semana
-      if (log.week_number && totalWeeks > 1 && log.week_number !== (dia.week_number || selectedWeek)) {
-        return false;
-      }
-      // 1. Coincidencia directa por routine_day_id
-      if (log.routine_day_id && (log.routine_day_id === dayId || log.routine_day_id === dia.id)) {
-        return true;
-      }
-      // 2. Coincidencia por nombre o etiqueta del día
-      const logName = (log.nombre_dia || log.dia_rutina || '').toLowerCase().trim();
-      if (!logName) return false;
-      return (
-        logName === dayId ||
-        logName === dayName ||
-        logName === dayLabel ||
-        (dayWeek && logName === dayWeek) ||
-        (dayName && logName.includes(dayName)) ||
-        logName.includes(dayLabel)
-      );
-    });
-  };
-
-  const isCurrentDayDone = Boolean(
-    currentDay && isDayCompletedToday(currentDay, selectedDayIndex)
-  );
-
-  // Inmutabilidad de Sesiones de Entrenamiento (Read-Only por el día actual)
-  const isReadOnly = isCurrentDayDone;
-
-  // Sesión guardada hoy (normalizada con bajadas para modo solo lectura tras recargar)
-  const todaySavedSessionLogs = useMemo(() => {
-    if (!isReadOnly || !studentSessionLogs || studentSessionLogs.length === 0) return null;
-    const todayStr = new Date().toISOString().split('T')[0];
-    const todayMatch = studentSessionLogs.find(sess => {
-      if (!sess?.fecha) return false;
-      return String(sess.fecha).split('T')[0] === todayStr;
-    });
-    return todayMatch?.session_exercise_logs ? normalizeSessionExerciseLogs(todayMatch.session_exercise_logs) : null;
-  }, [isReadOnly, studentSessionLogs]);
+  }, [workoutDraftKey, isReadOnly, hasLoadedSessionLogs]);
 
   // Guardar borrador inmediatamente en localStorage en cada interacción del alumno
   const saveWorkoutDraftImmediate = (nextPartial = {}) => {
-    if (!workoutDraftKey || isReadOnly) return;
+    if (!workoutDraftKey || isReadOnly || isSessionCompleted || isPastWeek) return;
     const merged = {
       completedSets: nextPartial.completedSets !== undefined ? nextPartial.completedSets : workoutStateRef.current.completedSets,
       exerciseLogs: nextPartial.exerciseLogs !== undefined ? nextPartial.exerciseLogs : workoutStateRef.current.exerciseLogs,
@@ -994,11 +1290,13 @@ export default function StudentPortal({ student, onLogout }) {
   };
 
   const updateSessionComments = (value) => {
+    if (isReadOnly) return;
     setSessionComments(value);
     saveWorkoutDraftImmediate({ sessionComments: value });
   };
 
   const updateSessionDifficulty = (value) => {
+    if (isReadOnly) return;
     setSessionDifficulty(value);
     saveWorkoutDraftImmediate({ sessionDifficulty: value });
   };
@@ -1025,10 +1323,6 @@ export default function StudentPortal({ student, onLogout }) {
       startRestTimer(descansoSugerido);
     }
   };
-
-  // Identificador único y estable por ejercicio (evita colisiones si item.id falta o se repite)
-  const getExerciseKey = (item, itemIdx) =>
-    item?.id ? String(item.id) : `ex-${itemIdx}-${item?.exercise_id || item?.exercise?.id || itemIdx}`;
 
   // Estadísticas en tiempo real de ejercicios/series completados del día actual
   const exerciseCompletionStats = useMemo(() => {
@@ -1080,7 +1374,7 @@ export default function StudentPortal({ student, onLogout }) {
 
   // Validación previa al tocar "Finalizar y Guardar Sesión"
   const handleRequestFinishWorkout = () => {
-    if (!currentDay || isReadOnly || isFinishingWorkout) return;
+    if (!currentDay || isReadOnly || isSessionCompleted || isPastWeek || isFinishingWorkout) return;
     if (exerciseCompletionStats.completedSetsAll === 0 || exerciseCompletionStats.incompleteExercisesCount > 0) {
       setShowIncompleteWarningModal(true);
     } else {
@@ -1089,7 +1383,8 @@ export default function StudentPortal({ student, onLogout }) {
   };
 
   const handleConfirmFinishWorkout = async () => {
-    if (!currentDay || isReadOnly) return;
+    // Doble seguridad: imposible repetir o reenviar una sesión finalizada o de semana anterior
+    if (!currentDay || isReadOnly || isSessionCompleted || isPastWeek || isFinishingWorkout) return;
 
     // 1. Filtrar estrictamente: SOLO incluir las series/ejercicios que el alumno marcó como completados
     const exercisesForLog = [];
@@ -1169,6 +1464,10 @@ export default function StudentPortal({ student, onLogout }) {
       // 2. Guardar en session_logs y session_exercise_logs ÚNICAMENTE lo marcado como completado
       const saveRes = await dataService.saveWorkoutSession({
         clientId: studentId,
+        routineId: activeRoutineId,
+        routineDayId: dayId,
+        dayName: currentDay.dia || dayLabel,
+        weekNumber: selectedWeek,
         comentarios: sessionComments,
         dificultad: sessionDifficulty,
         exercises: exercisesForLog
@@ -1261,8 +1560,8 @@ export default function StudentPortal({ student, onLogout }) {
         return isNaN(num) ? 0 : Math.max(0, Math.min(1000, num));
       };
 
-      const hasInMemoryCompleted = Object.keys(completedSets).length > 0;
-      const rawPersistedSource = savedSessionOverride?.session_exercise_logs || (!hasInMemoryCompleted ? todaySavedSessionLogs : null);
+      const rawPersistedSource = savedSessionOverride?.session_exercise_logs
+        || (normalizedMatchedSessionLogs.length > 0 ? normalizedMatchedSessionLogs : null);
       const persistedLogsSource = rawPersistedSource ? normalizeSessionExerciseLogs(rawPersistedSource) : null;
 
       // 1. Mapear SOLO datos realmente ejecutados (incluyendo volumen de bajadas/drop sets)
@@ -1272,7 +1571,7 @@ export default function StudentPortal({ student, onLogout }) {
       let completedExercisesNum = 0;
       const exercisesSummary = [];
 
-      if (persistedLogsSource && Array.isArray(persistedLogsSource) && !hasInMemoryCompleted) {
+      if (persistedLogsSource && Array.isArray(persistedLogsSource) && persistedLogsSource.length > 0) {
         const grouped = new Map();
         persistedLogsSource.forEach((log) => {
           if (!isExerciseLogCompleted(log)) return;
@@ -2154,12 +2453,13 @@ export default function StudentPortal({ student, onLogout }) {
                       Semanas del Ciclo ({totalWeeks} semanas):
                     </span>
                     <span className="text-[10px] font-bold text-brand-light">
-                      Semana en curso: Sem {calculateCurrentWeekNumber(startDate, totalWeeks)}
+                      Semana en curso: Sem {currentActiveWeek}
                     </span>
                   </div>
                   <div className="flex gap-2 overflow-x-auto pb-1 scrollbar-thin">
                     {Array.from({ length: totalWeeks }, (_, i) => i + 1).map((w) => {
-                      const isCurrentActiveWeek = calculateCurrentWeekNumber(startDate, totalWeeks) === w;
+                      const isCurrentActiveWeek = currentActiveWeek === w;
+                      const isWeekInPast = w < currentActiveWeek;
                       const isSelected = selectedWeek === w;
                       const weekExercises = (routine?.dias || [])
                         .filter(d => (d.week_number || 1) === w)
@@ -2175,15 +2475,24 @@ export default function StudentPortal({ student, onLogout }) {
                           className={`px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 transition-all flex items-center gap-1.5 border ${
                             isSelected
                               ? 'bg-brand text-white border-brand shadow-glow-red scale-[1.02]'
-                              : 'bg-dark-900 text-gray-400 hover:text-white border-dark-700'
+                              : isWeekInPast
+                                ? 'bg-dark-900/70 text-gray-400 hover:text-gray-200 border-dark-700/80'
+                                : 'bg-dark-900 text-gray-400 hover:text-white border-dark-700'
                           }`}
                         >
+                          {isWeekInPast && <Lock className="w-3 h-3 opacity-75 shrink-0" />}
                           <span>Semana {w}</span>
                           {isCurrentActiveWeek ? (
                             <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold ${
                               isSelected ? 'bg-white/20 text-white' : 'bg-brand/20 text-brand-light border border-brand/30'
                             }`}>
                               Actual
+                            </span>
+                          ) : isWeekInPast ? (
+                            <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold ${
+                              isSelected ? 'bg-white/20 text-white' : 'bg-dark-800 text-zinc-400 border border-dark-700'
+                            }`}>
+                              Anterior
                             </span>
                           ) : weekExercises > 0 ? (
                             <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold ${
@@ -2208,7 +2517,8 @@ export default function StudentPortal({ student, onLogout }) {
                   {currentWeekDays.map((d, index) => {
                     const dayLabel = d.dia_semana || (d.dia.includes('(') ? d.dia.split('(')[1].split(')')[0] : d.dia.split(':')[0]);
                     const isActive = selectedDayIndex === index;
-                    const isDoneToday = isDayCompletedToday(d, index);
+                    const dayCompletedSession = findCompletedSessionForDay(d, index, selectedWeek);
+                    const isDayDone = Boolean(dayCompletedSession);
                     const count = d.ejercicios?.length || 0;
                     return (
                       <button
@@ -2217,16 +2527,20 @@ export default function StudentPortal({ student, onLogout }) {
                         className={`px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 transition-all flex items-center gap-2 ${
                           isActive
                             ? 'bg-brand text-white shadow-glow-red scale-[1.02]'
-                            : isDoneToday
+                            : isDayDone
                               ? 'bg-emerald-950/40 text-emerald-300 border border-emerald-500/40 hover:border-emerald-500/70'
                               : 'bg-dark-900 text-gray-400 hover:text-white border border-dark-700'
                         }`}
                       >
-                        {isDoneToday && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 font-black" />}
+                        {isDayDone && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 font-black" />}
                         <span>{dayLabel}</span>
-                        {isDoneToday ? (
-                          <span className="text-[9px] px-1.5 py-0.5 rounded-full font-bold bg-emerald-500/25 text-emerald-300 border border-emerald-500/30">
-                            Completado hoy
+                        {isDayDone ? (
+                          <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold border ${
+                            isActive
+                              ? 'bg-white/20 text-white border-white/30'
+                              : 'bg-emerald-500/25 text-emerald-300 border-emerald-500/30'
+                          }`}>
+                            Finalizado
                           </span>
                         ) : (
                           <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
@@ -2243,27 +2557,50 @@ export default function StudentPortal({ student, onLogout }) {
                 </div>
               </div>
 
-            {/* Feedback Visual Superior (Banner Informativo de Solo Lectura por Día Completado Hoy) */}
+            {/* Banner Discreto de Modo Solo Lectura (Sesión Finalizada o Semana Anterior) */}
             {isReadOnly && (
-              <div className="bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 p-3.5 sm:p-4 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6 text-xs sm:text-sm font-medium">
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 className="w-5 h-5 flex-shrink-0 text-emerald-400" />
-                  <span>Entrenamiento finalizado. Modo solo lectura por hoy.</span>
-                </div>
-                <div className="flex items-center gap-2 self-end sm:self-auto">
-                  <button
-                    type="button"
-                    onClick={handleOpenShareSummaryModal}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md transition-all active:scale-95 cursor-pointer"
-                  >
-                    <Share2 className="w-3.5 h-3.5" />
-                    <span>Compartir en Stories</span>
-                  </button>
-                  <span className="px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/30 text-[10px] font-bold text-emerald-300 uppercase tracking-wider shrink-0">
-                    Completado
+              isSessionCompleted ? (
+                (() => {
+                  const completedDateLabel = formatSessionCompletedDate(matchedSessionLog?.fecha);
+                  const { difficulty: matchedDiff } = parseSessionFeedback(matchedSessionLog);
+                  const matchedDiffBadge = getDifficultyBadgeConfig(matchedDiff);
+                  return (
+                    <div className="bg-emerald-500/10 border border-emerald-500/25 text-emerald-200 px-3.5 py-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs sm:text-sm font-medium">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="leading-snug">
+                          ✅ Entrenamiento finalizado el <strong className="font-bold text-emerald-300">{completedDateLabel}</strong> — Solo lectura
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
+                        {matchedDiffBadge && (
+                          <span className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] font-bold ${matchedDiffBadge.badgeClass}`}>
+                            <span>{matchedDiffBadge.emoji}</span>
+                            <span>{matchedDiffBadge.label}</span>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenShareSummaryModal(matchedSessionLog)}
+                          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 text-white font-bold text-[11px] shadow-sm transition-all active:scale-95 cursor-pointer"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                          <span>Compartir</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()
+              ) : (
+                <div className="bg-amber-500/10 border border-amber-500/25 text-amber-200 px-3.5 py-3 rounded-xl flex items-center justify-between gap-2.5 text-xs sm:text-sm font-medium">
+                  <span className="leading-snug">
+                    📅 Semana anterior — Solo lectura
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[10px] font-bold text-amber-300 uppercase tracking-wider shrink-0">
+                    <Lock className="w-3 h-3" />
+                    Bloqueado
                   </span>
                 </div>
-              </div>
+              )
             )}
 
             {/* Nombre y Enfoque del Día Seleccionado */}
@@ -2289,6 +2626,13 @@ export default function StudentPortal({ student, onLogout }) {
                     const hasIntensity = Boolean(item.recommended_intensity || item.intensidad_recomendada);
                     const restParamForSet = isInSuperset ? (supersetRestSec || item.descanso_seg || item.descanso || 90) : (item.descanso_seg || item.descanso || 90);
                     const shouldTriggerRestOnSet = !isInSuperset || isLastInSuperset;
+                    const readOnlyEx = (isSessionCompleted && readOnlyExerciseDataByKey)
+                      ? readOnlyExerciseDataByKey[exKey]
+                      : null;
+                    const isSkippedExercise = Boolean(isSessionCompleted && readOnlyEx && !readOnlyEx.isExerciseDone);
+                    const intensityValue = isReadOnly
+                      ? (isSessionCompleted ? (readOnlyEx?.actualIntensity || '') : '')
+                      : (exerciseLogs[`${exKey}_actual_intensity`] ?? exerciseLogs[`${exKey}_intensity`] ?? '');
 
                     // Columnas de parámetros: en superseries el descanso se muestra UNA sola vez al final del bloque
                     const paramGridCols = isInSuperset
@@ -2296,7 +2640,7 @@ export default function StudentPortal({ student, onLogout }) {
                       : (hasIntensity ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3');
 
                     return (
-                      <div key={exKey} className="space-y-3">
+                      <div key={exKey} className={`space-y-3 ${isSkippedExercise ? 'opacity-70' : ''}`}>
                         <div className="flex items-start gap-3">
                           <div className="w-16 h-16 rounded-xl bg-white p-1 border border-dark-700 shrink-0 flex items-center justify-center overflow-hidden">
                             <StaticGif
@@ -2314,6 +2658,12 @@ export default function StudentPortal({ student, onLogout }) {
                                 <span className="inline-flex items-center gap-1 text-[10px] font-black px-1.5 py-0.5 rounded bg-orange-500/20 border border-orange-500/40 text-orange-300 uppercase tracking-wider">
                                   <TrendingDown className="w-3 h-3" />
                                   DROP
+                                </span>
+                              )}
+                              {isSkippedExercise && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-500/15 border border-red-500/35 text-red-300 uppercase tracking-wider">
+                                  <XCircle className="w-3 h-3" />
+                                  No realizado
                                 </span>
                               )}
                             </div>
@@ -2389,8 +2739,15 @@ export default function StudentPortal({ student, onLogout }) {
                               <Dumbbell className="w-3.5 h-3.5" />
                               Registro Serie por Serie
                             </span>
-                            <span className="text-[10px] text-gray-400 font-normal">
-                              {isReadOnly ? 'Bloqueado (Solo lectura)' : 'Toca "Listo" al terminar cada serie'}
+                            <span className="text-[10px] text-gray-400 font-normal flex items-center gap-1">
+                              {isReadOnly ? (
+                                <>
+                                  <Lock className="w-3 h-3 text-gray-500" />
+                                  <span>Solo lectura</span>
+                                </>
+                              ) : (
+                                'Toca "Listo" al terminar cada serie'
+                              )}
                             </span>
                           </div>
 
@@ -2405,31 +2762,34 @@ export default function StudentPortal({ student, onLogout }) {
                           {/* Filas independientes por cada serie (+ bajadas si es Drop Set) */}
                           <div className="space-y-2">
                             {Array.from({ length: Math.max(1, parseInt(item.series, 10) || 1) }).map((_, sIdx) => {
-                              let isDone = Boolean(completedSets[`${exKey}-${sIdx}`]);
-                              let readOnlySavedDrops = null;
+                              let isDone = false;
+                              let setPeso = '';
+                              let setReps = '';
+                              let currentSetDrops = [];
 
-                              if (isReadOnly && Object.keys(completedSets).length === 0) {
-                                if (todaySavedSessionLogs) {
-                                  const exNameNorm = (item.exercise?.nombre || '').toLowerCase().trim();
-                                  const matchingExLogs = todaySavedSessionLogs.filter(
-                                    l => (l.exercise_name || '').toLowerCase().trim() === exNameNorm
-                                  );
-                                  if (matchingExLogs[sIdx]) {
-                                    isDone = isExerciseLogCompleted(matchingExLogs[sIdx]);
-                                    readOnlySavedDrops = matchingExLogs[sIdx].bajadas || [];
-                                  } else {
-                                    isDone = false;
-                                  }
-                                } else {
+                              if (isReadOnly) {
+                                const savedSetRow = isSessionCompleted ? readOnlyEx?.setsByIdx?.[sIdx] : null;
+                                if (savedSetRow && isExerciseLogCompleted(savedSetRow)) {
                                   isDone = true;
+                                  setPeso = (savedSetRow.actual_weight !== null && savedSetRow.actual_weight !== undefined)
+                                    ? String(savedSetRow.actual_weight)
+                                    : '';
+                                  setReps = (savedSetRow.actual_reps !== null && savedSetRow.actual_reps !== undefined)
+                                    ? String(savedSetRow.actual_reps)
+                                    : '';
+                                  currentSetDrops = Array.isArray(savedSetRow.bajadas) ? savedSetRow.bajadas : [];
+                                } else {
+                                  isDone = false;
+                                  setPeso = '';
+                                  setReps = '';
+                                  currentSetDrops = [];
                                 }
+                              } else {
+                                isDone = Boolean(completedSets[`${exKey}-${sIdx}`]);
+                                setPeso = exerciseLogs[`${exKey}_set_${sIdx}_peso`] ?? '';
+                                setReps = exerciseLogs[`${exKey}_set_${sIdx}_reps`] ?? '';
+                                currentSetDrops = dropSets[`${exKey}-${sIdx}`] || [];
                               }
-
-                              const setPeso = exerciseLogs[`${exKey}_set_${sIdx}_peso`] ?? '';
-                              const setReps = exerciseLogs[`${exKey}_set_${sIdx}_reps`] ?? '';
-                              const currentSetDrops = readOnlySavedDrops !== null
-                                ? readOnlySavedDrops
-                                : (dropSets[`${exKey}-${sIdx}`] || []);
 
                               return (
                                 <div key={sIdx} className="space-y-1.5">
@@ -2438,7 +2798,7 @@ export default function StudentPortal({ student, onLogout }) {
                                       isDone
                                         ? 'bg-emerald-950/30 border-emerald-500/40 shadow-sm'
                                         : isReadOnly
-                                          ? 'bg-dark-950/50 border-dark-800/80 opacity-60'
+                                          ? 'bg-dark-950/50 border-dark-800/80 opacity-65'
                                           : 'bg-dark-900 border-dark-700/80 hover:border-dark-600'
                                     }`}
                                   >
@@ -2466,10 +2826,11 @@ export default function StudentPortal({ student, onLogout }) {
                                         inputMode="decimal"
                                         autoComplete="off"
                                         disabled={isReadOnly}
+                                        readOnly={isReadOnly}
                                         value={setPeso}
                                         onChange={(e) => updateExerciseLogField(`${exKey}_set_${sIdx}_peso`, e.target.value.replace(/[^0-9.,]/g, ''))}
-                                        placeholder={item.peso_sugerido ? `${item.peso_sugerido}` : 'kg'}
-                                        className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed transition-colors min-h-[38px]"
+                                        placeholder={isReadOnly ? '—' : (item.peso_sugerido ? `${item.peso_sugerido}` : 'kg')}
+                                        className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-65 disabled:bg-dark-950/60 disabled:border-dark-800 disabled:text-gray-200 disabled:cursor-not-allowed transition-colors min-h-[38px]"
                                       />
                                     </div>
 
@@ -2480,10 +2841,11 @@ export default function StudentPortal({ student, onLogout }) {
                                         inputMode="numeric"
                                         autoComplete="off"
                                         disabled={isReadOnly}
+                                        readOnly={isReadOnly}
                                         value={setReps}
                                         onChange={(e) => updateExerciseLogField(`${exKey}_set_${sIdx}_reps`, e.target.value.replace(/[^0-9]/g, ''))}
-                                        placeholder={item.repeticiones ? `${item.repeticiones}` : 'reps'}
-                                        className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed transition-colors min-h-[38px]"
+                                        placeholder={isReadOnly ? '—' : (item.repeticiones ? `${item.repeticiones}` : 'reps')}
+                                        className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-65 disabled:bg-dark-950/60 disabled:border-dark-800 disabled:text-gray-200 disabled:cursor-not-allowed transition-colors min-h-[38px]"
                                       />
                                     </div>
 
@@ -2496,19 +2858,31 @@ export default function StudentPortal({ student, onLogout }) {
                                         className={`w-full min-h-[38px] px-1.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1 border select-none ${
                                           isDone
                                             ? isReadOnly
-                                              ? 'bg-emerald-950/60 text-emerald-400 border-emerald-500/30'
+                                              ? 'bg-emerald-950/60 text-emerald-400 border-emerald-500/30 cursor-not-allowed'
                                               : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500 shadow-md shadow-emerald-950/50 active:scale-95'
                                             : isReadOnly
-                                              ? 'bg-red-950/30 text-red-400/80 border-red-900/40 cursor-not-allowed'
+                                              ? isSessionCompleted
+                                                ? 'bg-red-950/30 text-red-400/80 border-red-900/40 cursor-not-allowed'
+                                                : 'bg-dark-900/70 text-gray-500 border-dark-800 cursor-not-allowed'
                                               : 'bg-dark-800 hover:bg-dark-750 text-gray-300 border-dark-700 hover:border-gray-500 hover:text-white active:scale-95'
                                         }`}
                                       >
                                         {isReadOnly && !isDone ? (
-                                          <XCircle className="w-3.5 h-3.5 text-red-400/80" />
+                                          isSessionCompleted ? (
+                                            <XCircle className="w-3.5 h-3.5 text-red-400/80" />
+                                          ) : (
+                                            <Lock className="w-3 h-3 text-gray-500" />
+                                          )
                                         ) : (
-                                          <CheckCircle2 className={`w-3.5 h-3.5 ${isDone ? 'text-white' : 'text-gray-500'}`} />
+                                          <CheckCircle2 className={`w-3.5 h-3.5 ${isDone ? (isReadOnly ? 'text-emerald-400' : 'text-white') : 'text-gray-500'}`} />
                                         )}
-                                        <span>{isDone ? 'Hecha' : (isReadOnly ? 'Omitida' : 'Listo')}</span>
+                                        <span className="truncate">
+                                          {isDone
+                                            ? 'Hecha'
+                                            : isReadOnly
+                                              ? (isSessionCompleted ? 'Omitida' : 'Sin reg.')
+                                              : 'Listo'}
+                                        </span>
                                       </button>
                                     </div>
                                   </div>
@@ -2532,10 +2906,11 @@ export default function StudentPortal({ student, onLogout }) {
                                               inputMode="decimal"
                                               autoComplete="off"
                                               disabled={isReadOnly}
+                                              readOnly={isReadOnly}
                                               value={drop.peso ?? ''}
                                               onChange={(e) => handleUpdateDropSet(exKey, sIdx, dIdx, 'peso', e.target.value)}
-                                              placeholder="kg"
-                                              className="w-full bg-dark-950 border border-orange-500/30 focus:border-orange-400 rounded-lg px-2 py-1 text-xs text-orange-200 text-center font-bold placeholder-gray-600 focus:outline-none disabled:opacity-60 min-h-[34px]"
+                                              placeholder={isReadOnly ? '—' : 'kg'}
+                                              className="w-full bg-dark-950 border border-orange-500/30 focus:border-orange-400 rounded-lg px-2 py-1 text-xs text-orange-200 text-center font-bold placeholder-gray-600 focus:outline-none disabled:opacity-65 disabled:cursor-not-allowed min-h-[34px]"
                                             />
                                           </div>
                                           <div className="col-span-3">
@@ -2544,10 +2919,11 @@ export default function StudentPortal({ student, onLogout }) {
                                               inputMode="numeric"
                                               autoComplete="off"
                                               disabled={isReadOnly}
+                                              readOnly={isReadOnly}
                                               value={drop.reps ?? ''}
                                               onChange={(e) => handleUpdateDropSet(exKey, sIdx, dIdx, 'reps', e.target.value)}
-                                              placeholder="reps"
-                                              className="w-full bg-dark-950 border border-orange-500/30 focus:border-orange-400 rounded-lg px-2 py-1 text-xs text-white text-center font-bold placeholder-gray-600 focus:outline-none disabled:opacity-60 min-h-[34px]"
+                                              placeholder={isReadOnly ? '—' : 'reps'}
+                                              className="w-full bg-dark-950 border border-orange-500/30 focus:border-orange-400 rounded-lg px-2 py-1 text-xs text-white text-center font-bold placeholder-gray-600 focus:outline-none disabled:opacity-65 disabled:cursor-not-allowed min-h-[34px]"
                                             />
                                           </div>
                                           <div className="col-span-3 flex justify-center">
@@ -2568,7 +2944,7 @@ export default function StudentPortal({ student, onLogout }) {
                                     </div>
                                   )}
 
-                                  {/* Botón compacto "+ Bajada" cuando el ejercicio es Drop Set */}
+                                  {/* Botón compacto "+ Bajada" cuando el ejercicio es Drop Set (oculto en solo lectura) */}
                                   {isDropSetExercise && !isReadOnly && (
                                     <div className="flex justify-end pr-1">
                                       <button
@@ -2608,10 +2984,11 @@ export default function StudentPortal({ student, onLogout }) {
                               <input
                                 type="text"
                                 disabled={isReadOnly}
-                                value={exerciseLogs[`${exKey}_actual_intensity`] ?? exerciseLogs[`${exKey}_intensity`] ?? ''}
+                                readOnly={isReadOnly}
+                                value={intensityValue}
                                 onChange={(e) => updateExerciseLogField(`${exKey}_actual_intensity`, e.target.value)}
-                                placeholder={(item.recommended_intensity || item.intensidad_recomendada) || 'Ej: RPE 8'}
-                                className="w-full bg-dark-900 border border-dark-700 focus:border-amber-400 rounded-lg px-2.5 py-1.5 text-xs text-amber-300 font-bold text-center placeholder-gray-600 focus:outline-none disabled:opacity-50 transition-colors min-h-[36px]"
+                                placeholder={isReadOnly ? '—' : ((item.recommended_intensity || item.intensidad_recomendada) || 'Ej: RPE 8')}
+                                className="w-full bg-dark-900 border border-dark-700 focus:border-amber-400 rounded-lg px-2.5 py-1.5 text-xs text-amber-300 font-bold text-center placeholder-gray-600 focus:outline-none disabled:opacity-60 disabled:bg-dark-950/60 disabled:cursor-not-allowed transition-colors min-h-[36px]"
                               />
                             </div>
                           </div>
@@ -2692,9 +3069,9 @@ export default function StudentPortal({ student, onLogout }) {
                   });
                 })()}
 
-                {/* BOTÓN FINALIZAR Y GUARDAR SESIÓN (O COMPARTIR EN STORIES SI ESTÁ COMPLETADO) */}
-                <div className="pt-3 space-y-2">
-                  {!isReadOnly && (
+                {/* BOTÓN FINALIZAR Y GUARDAR SESIÓN — Oculto por completo en Modo Solo Lectura */}
+                {!isReadOnly && (
+                  <div className="pt-3 space-y-2">
                     <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-dark-900/80 border border-dark-700/80 text-[11px]">
                       <span className="text-gray-400 font-medium">Progreso del día:</span>
                       <span className={`font-bold ${
@@ -2707,17 +3084,6 @@ export default function StudentPortal({ student, onLogout }) {
                         {exerciseCompletionStats.completedSetsAll}/{exerciseCompletionStats.totalSetsAll} series · {exerciseCompletionStats.startedExercisesCount}/{exerciseCompletionStats.totalExercises} ejercicios
                       </span>
                     </div>
-                  )}
-                  {isReadOnly ? (
-                    <button
-                      type="button"
-                      onClick={() => handleOpenShareSummaryModal()}
-                      className="bg-emerald-950/60 border border-emerald-500/50 hover:bg-emerald-900/60 w-full p-4 rounded-xl text-base sm:text-lg font-bold text-emerald-300 flex items-center justify-center gap-2 transition-all cursor-pointer shadow-lg active:scale-[0.98]"
-                    >
-                      <Share2 className="w-5 h-5 text-emerald-400" />
-                      <span>Compartir Resumen en Stories</span>
-                    </button>
-                  ) : (
                     <button
                       type="button"
                       onClick={handleRequestFinishWorkout}
@@ -2727,8 +3093,8 @@ export default function StudentPortal({ student, onLogout }) {
                       <Flame className="w-6 h-6 text-amber-300" />
                       <span>Finalizar y Guardar Sesión</span>
                     </button>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="card-dark rounded-2xl p-8 text-center space-y-2 border border-dashed border-dark-700">
@@ -3248,7 +3614,7 @@ export default function StudentPortal({ student, onLogout }) {
       )}
 
       {/* 2a. Modal Advertencia: Entrenamiento Incompleto o Sin Ejercicios Marcados */}
-      {showIncompleteWarningModal && (
+      {!isReadOnly && showIncompleteWarningModal && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-2xl bg-dark-900 border border-amber-500/40 shadow-2xl p-6 text-center space-y-4 animate-in zoom-in-95 max-h-[90vh] overflow-y-auto">
             <div className="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 mx-auto">
@@ -3398,7 +3764,7 @@ export default function StudentPortal({ student, onLogout }) {
       )}
 
       {/* 2b. Modal Confirmación: Finalizar Entreno & Guardar Sesión con Feedback (rutina completa) */}
-      {showFinishConfirmModal && (
+      {!isReadOnly && showFinishConfirmModal && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-2xl bg-dark-900 border border-dark-700 shadow-2xl p-6 text-center space-y-4 animate-in zoom-in-95 max-h-[90vh] overflow-y-auto">
             <div className="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 mx-auto">

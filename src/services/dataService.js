@@ -130,10 +130,89 @@ export function normalizeDifficulty(val) {
   return VALID_DIFFICULTIES.has(clean) ? clean : null;
 }
 
+const SESSION_META_TAG_REGEX = /\s*\[Meta:([^\]]+)\]\s*/gi;
+
+function buildEncodedSessionMetaTag({ weekNumber = null, routineDayId = null, dayName = null, routineId = null } = {}) {
+  const sanitize = (v) => String(v ?? '').replace(/[;\[\]]/g, ' ').trim();
+  const parts = [];
+  const parsedWeek = parseInt(weekNumber, 10);
+  if (!isNaN(parsedWeek) && parsedWeek >= 1) parts.push(`w=${parsedWeek}`);
+  if (routineDayId) parts.push(`dayId=${sanitize(routineDayId)}`);
+  if (dayName) parts.push(`day=${sanitize(dayName)}`);
+  if (routineId) parts.push(`rid=${sanitize(routineId)}`);
+  return parts.length > 0 ? `[Meta:${parts.join(';')}]` : '';
+}
+
+export function parseSessionMeta(session) {
+  if (!session) {
+    return {
+      weekNumber: null,
+      routineDayId: null,
+      dayName: null,
+      routineId: null,
+      hasExplicitMeta: false
+    };
+  }
+
+  let weekNumber = session.week_number !== undefined && session.week_number !== null
+    ? (parseInt(session.week_number, 10) || null)
+    : null;
+  let routineDayId = session.routine_day_id ? String(session.routine_day_id).trim() : null;
+  let dayName = (session.nombre_dia || session.dia_rutina) ? String(session.nombre_dia || session.dia_rutina).trim() : null;
+  let routineId = session.routine_id ? String(session.routine_id).trim() : null;
+  let hasExplicitMeta = Boolean(routineDayId || dayName || routineId);
+
+  const rawComment = session.comentarios_alumno ? String(session.comentarios_alumno) : '';
+  const metaMatch = rawComment.match(/\[Meta:([^\]]+)\]/i);
+  if (metaMatch && metaMatch[1]) {
+    hasExplicitMeta = true;
+    metaMatch[1].split(';').forEach((pair) => {
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx === -1) return;
+      const k = pair.slice(0, eqIdx).trim().toLowerCase();
+      const v = pair.slice(eqIdx + 1).trim();
+      if (!v) return;
+      if (k === 'w') {
+        const parsedW = parseInt(v, 10);
+        if (!isNaN(parsedW) && parsedW >= 1) weekNumber = parsedW;
+      } else if (k === 'dayid' && !routineDayId) {
+        routineDayId = v;
+      } else if (k === 'day' && !dayName) {
+        dayName = v;
+      } else if (k === 'rid' && !routineId) {
+        routineId = v;
+      }
+    });
+  }
+
+  return {
+    weekNumber,
+    routineDayId,
+    dayName,
+    routineId,
+    hasExplicitMeta
+  };
+}
+
+function enrichSessionLogMeta(session) {
+  if (!session) return session;
+  const meta = parseSessionMeta(session);
+  return {
+    ...session,
+    week_number: meta.weekNumber ?? session.week_number ?? null,
+    routine_day_id: meta.routineDayId ?? session.routine_day_id ?? null,
+    nombre_dia: meta.dayName ?? session.nombre_dia ?? null,
+    routine_id: meta.routineId ?? session.routine_id ?? null
+  };
+}
+
 export function parseSessionFeedback(session) {
   if (!session) return { difficulty: null, cleanComment: '' };
   let difficulty = normalizeDifficulty(session.dificultad_percibida || session.dificultad);
   let cleanComment = session.comentarios_alumno ? String(session.comentarios_alumno).trim() : '';
+
+  // Remover etiqueta interna [Meta:...] si existiera como fallback de columnas opcionales
+  cleanComment = cleanComment.replace(SESSION_META_TAG_REGEX, ' ').trim();
 
   const tagRegex = /^\[Percepci[oó]n:\s*(Suave|Normal|Duro)\]\s*/i;
   const match = cleanComment.match(tagRegex);
@@ -2776,7 +2855,16 @@ export const dataService = {
   // ==========================================================
   // REGISTRO DE ENTRENAMIENTO REAL (FEEDBACK DE CARGAS & SESIONES)
   // ==========================================================
-  async saveWorkoutSession({ clientId, comentarios, dificultad = null, exercises = [] }) {
+  async saveWorkoutSession({
+    clientId,
+    routineId = null,
+    routineDayId = null,
+    dayName = null,
+    weekNumber = 1,
+    comentarios,
+    dificultad = null,
+    exercises = []
+  }) {
     if (!clientId) {
       console.error('[DataService] saveWorkoutSession requiere clientId');
       return { data: null, error: new Error('clientId es requerido') };
@@ -2784,50 +2872,93 @@ export const dataService = {
 
     const normDiff = normalizeDifficulty(dificultad);
     const trimmedComment = comentarios ? String(comentarios).trim() : '';
+    const parsedWeek = parseInt(weekNumber, 10) || 1;
+    const cleanRoutineId = routineId ? String(routineId).trim() : null;
+    const cleanRoutineDayId = routineDayId ? String(routineDayId).trim() : null;
+    const cleanDayName = dayName ? String(dayName).trim() : null;
+
+    const buildFallbackComment = (includeDiffTag, includeMetaTag) => {
+      const parts = [];
+      if (includeDiffTag && normDiff) {
+        const diffLabel = normDiff.charAt(0).toUpperCase() + normDiff.slice(1);
+        parts.push(`[Percepción: ${diffLabel}]`);
+      }
+      if (includeMetaTag) {
+        const metaTag = buildEncodedSessionMetaTag({
+          weekNumber: parsedWeek,
+          routineDayId: cleanRoutineDayId,
+          dayName: cleanDayName,
+          routineId: cleanRoutineId
+        });
+        if (metaTag) parts.push(metaTag);
+      }
+      if (trimmedComment) parts.push(trimmedComment);
+      return parts.length > 0 ? parts.join(' ') : null;
+    };
 
     try {
-      const sessionPayload = {
+      const nowIso = new Date().toISOString();
+      const fullSessionPayload = {
         client_id: clientId,
-        fecha: new Date().toISOString(),
+        fecha: nowIso,
         comentarios_alumno: trimmedComment || null,
-        ...(normDiff ? { dificultad_percibida: normDiff } : {})
+        week_number: parsedWeek,
+        ...(normDiff ? { dificultad_percibida: normDiff } : {}),
+        ...(cleanRoutineId ? { routine_id: cleanRoutineId } : {}),
+        ...(cleanRoutineDayId ? { routine_day_id: cleanRoutineDayId } : {}),
+        ...(cleanDayName ? { nombre_dia: cleanDayName } : {})
       };
+
+      const isMissingSessionColError = (err) =>
+        Boolean(err) && (
+          err.code === '42703' ||
+          err.code === 'PGRST204' ||
+          /dificultad_percibida|routine_id|routine_day_id|nombre_dia|week_number/i.test(err.message || '')
+        );
 
       let { data: sessionData, error: sessionError } = await withAuthRetry(() =>
         supabase
           .from('session_logs')
-          .insert([sessionPayload])
+          .insert([fullSessionPayload])
           .select()
           .single()
       );
 
-      // Fallback compatible si la columna 'dificultad_percibida' aún no fue migrada en Supabase
-      if (
-        sessionError &&
-        normDiff &&
-        (sessionError.code === '42703' ||
-          sessionError.code === 'PGRST204' ||
-          /dificultad_percibida/i.test(sessionError.message || ''))
-      ) {
-        console.warn('[DataService] Columna dificultad_percibida pendiente en session_logs. Guardando percepción en comentarios_alumno...');
-        const diffLabel = normDiff.charAt(0).toUpperCase() + normDiff.slice(1);
-        const encodedComment = trimmedComment
-          ? `[Percepción: ${diffLabel}] ${trimmedComment}`
-          : `[Percepción: ${diffLabel}]`;
+      // Fallback progresivo si alguna columna opcional aún no fue migrada en session_logs
+      if (isMissingSessionColError(sessionError)) {
+        const optionalCols = ['dificultad_percibida', 'routine_id', 'routine_day_id', 'nombre_dia', 'week_number'];
+        const droppedCols = new Set();
 
-        const retrySession = await withAuthRetry(() =>
-          supabase
-            .from('session_logs')
-            .insert([{
-              client_id: clientId,
-              fecha: sessionPayload.fecha,
-              comentarios_alumno: encodedComment
-            }])
-            .select()
-            .single()
-        );
-        sessionData = retrySession.data;
-        sessionError = retrySession.error;
+        for (let attempt = 0; attempt < 5 && isMissingSessionColError(sessionError); attempt++) {
+          const msg = sessionError.message || '';
+          let matchedAny = false;
+          optionalCols.forEach((col) => {
+            if (new RegExp(col, 'i').test(msg)) {
+              droppedCols.add(col);
+              matchedAny = true;
+            }
+          });
+          if (!matchedAny) {
+            optionalCols.forEach((col) => droppedCols.add(col));
+          }
+
+          const needsDiffTag = droppedCols.has('dificultad_percibida') && Boolean(normDiff);
+          const needsMetaTag = droppedCols.has('routine_day_id') || droppedCols.has('nombre_dia') || droppedCols.has('week_number') || droppedCols.has('routine_id');
+
+          const attemptPayload = { ...fullSessionPayload };
+          droppedCols.forEach((col) => { delete attemptPayload[col]; });
+          attemptPayload.comentarios_alumno = buildFallbackComment(needsDiffTag, needsMetaTag);
+
+          const retrySession = await withAuthRetry(() =>
+            supabase
+              .from('session_logs')
+              .insert([attemptPayload])
+              .select()
+              .single()
+          );
+          sessionData = retrySession.data;
+          sessionError = retrySession.error;
+        }
       }
 
       if (sessionError) {
@@ -2835,8 +2966,15 @@ export const dataService = {
         throw sessionError;
       }
 
-      if (sessionData && normDiff && !sessionData.dificultad_percibida) {
-        sessionData = { ...sessionData, dificultad_percibida: normDiff };
+      if (sessionData) {
+        sessionData = enrichSessionLogMeta({
+          ...sessionData,
+          dificultad_percibida: sessionData.dificultad_percibida || normDiff || null,
+          routine_id: sessionData.routine_id || cleanRoutineId || null,
+          routine_day_id: sessionData.routine_day_id || cleanRoutineDayId || null,
+          nombre_dia: sessionData.nombre_dia || cleanDayName || null,
+          week_number: sessionData.week_number || parsedWeek
+        });
       }
 
       const sessionLogId = sessionData.id;
@@ -3049,6 +3187,7 @@ export const dataService = {
     if (!clientId) return [];
 
     let supabaseLogs = [];
+    let supabaseSucceeded = false;
     try {
       const { data, error } = await withAuthRetry(() =>
         supabase
@@ -3060,23 +3199,40 @@ export const dataService = {
 
       if (!error && Array.isArray(data)) {
         supabaseLogs = data;
+        supabaseSucceeded = true;
       }
     } catch (err) {
       console.warn('[DataService] Error consultando session_logs:', err);
     }
 
-    // Combinar con almacenamiento local
+    // Cargar metadatos locales de respaldo (por si columnas opcionales aún no están migradas)
     let localLogs = [];
     try {
       const raw = localStorage.getItem(`ec_session_logs_${clientId}`);
       if (raw) localLogs = JSON.parse(raw);
     } catch (e) {}
 
-    const logsMap = new Map();
-    localLogs.forEach(l => logsMap.set(l.id, l));
-    supabaseLogs.forEach(l => logsMap.set(l.id, l));
+    if (supabaseSucceeded) {
+      const localById = new Map((Array.isArray(localLogs) ? localLogs : []).map(l => [l.id, l]));
+      const merged = supabaseLogs.map((l) => {
+        const enrichedRemote = enrichSessionLogMeta(l);
+        const local = localById.get(l.id);
+        if (!local) return enrichedRemote;
+        const enrichedLocal = enrichSessionLogMeta(local);
+        return {
+          ...enrichedRemote,
+          routine_id: enrichedRemote.routine_id ?? enrichedLocal.routine_id ?? null,
+          routine_day_id: enrichedRemote.routine_day_id ?? enrichedLocal.routine_day_id ?? null,
+          nombre_dia: enrichedRemote.nombre_dia ?? enrichedLocal.nombre_dia ?? null,
+          week_number: enrichedRemote.week_number ?? enrichedLocal.week_number ?? null
+        };
+      });
+      return merged.sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
+    }
 
-    return Array.from(logsMap.values()).sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
+    return (Array.isArray(localLogs) ? localLogs : [])
+      .map(enrichSessionLogMeta)
+      .sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
   },
 
   async getRecentSessionFeedbacks(limit = 6) {

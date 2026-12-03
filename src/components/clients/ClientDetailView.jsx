@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { 
   ArrowLeft, 
   MessageSquare, 
@@ -12,6 +12,7 @@ import {
   Dumbbell, 
   FileText, 
   CheckCircle2, 
+  Check,
   Plus, 
   ArrowDownRight, 
   ArrowUpRight, 
@@ -22,6 +23,7 @@ import {
   Award, 
   X, 
   Save, 
+  ChevronLeft,
   ChevronRight,
   AlertCircle,
   AlertTriangle,
@@ -40,20 +42,98 @@ import {
   Tooltip, 
   ResponsiveContainer 
 } from 'recharts';
-import { dataService } from '../../services/dataService';
+import { dataService, parseSessionMeta } from '../../services/dataService';
 import ClientAvatar from '../common/ClientAvatar';
 import EditClientModal from './EditClientModal';
 import RegisterPaymentModal from '../finance/RegisterPaymentModal';
 import MedicalRecordViewOnly from '../medical/MedicalRecordViewOnly';
 import WorkoutSessionProgress from '../progress/WorkoutSessionProgress';
 import RoutineEditorModal from '../routines/RoutineEditorModal';
-import { groupExercisesBySuperset } from '../../utils/routineGroupUtils';
+import { groupExercisesBySuperset, normalizeSessionExerciseLogs } from '../../utils/routineGroupUtils';
 import { 
   calcularEstadoPago, 
   getEstadoPagoConfig, 
   obtenerNombrePlanAlumno, 
   formatearFechaPago 
 } from '../../utils/paymentUtils';
+
+function parseLocalDateOnly(dateStr) {
+  if (!dateStr) return null;
+  const isoDay = String(dateStr).split('T')[0];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoDay)) {
+    const [y, m, d] = isoDay.split('-').map(Number);
+    return new Date(y, m - 1, d, 0, 0, 0, 0);
+  }
+  const parsed = new Date(dateStr);
+  if (isNaN(parsed.getTime())) return null;
+  return new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 0, 0, 0, 0);
+}
+
+function normalizeMatchText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+function getLocalDateKey(dateInput) {
+  if (!dateInput) return '';
+  if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+    return dateInput.trim();
+  }
+  const d = new Date(dateInput);
+  if (isNaN(d.getTime())) return String(dateInput).split('T')[0];
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getCalendarWeekRangeForOffset(weekOffset = 0, refDate = new Date()) {
+  const d = new Date(refDate);
+  const day = d.getDay(); // 0=Dom, 1=Lun..6=Sáb
+  const diffToMonday = d.getDate() - day + (day === 0 ? -6 : 1) + (weekOffset * 7);
+  const monday = new Date(d.getFullYear(), d.getMonth(), diffToMonday, 0, 0, 0, 0);
+  const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6, 23, 59, 59, 999);
+  return { startMs: monday.getTime(), endMs: sunday.getTime(), monday, sunday };
+}
+
+function computePlanWeekNumber(startDateStr, refDate = new Date(), maxWeeks = null) {
+  if (!startDateStr) return 1;
+  const start = parseLocalDateOnly(startDateStr);
+  if (!start) return 1;
+  const target = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate(), 0, 0, 0, 0);
+  const diffDays = Math.floor((target.getTime() - start.getTime()) / (1000 * 60 * 60 * 24));
+  if (diffDays < 0) return 1;
+  const week = Math.floor(diffDays / 7) + 1;
+  if (maxWeeks && maxWeeks > 1) {
+    return Math.min(Math.max(1, week), maxWeeks);
+  }
+  return Math.max(1, week);
+}
+
+function formatShortDayMonth(dateInput) {
+  if (!dateInput) return '';
+  try {
+    const d = new Date(dateInput);
+    if (isNaN(d.getTime())) return String(dateInput).split('T')[0];
+    return d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function formatFullShortDate(dateInput) {
+  if (!dateInput) return '';
+  try {
+    const d = new Date(dateInput);
+    if (isNaN(d.getTime())) return String(dateInput).split('T')[0];
+    return d.toLocaleDateString('es-AR', { day: 'numeric', month: 'short', year: 'numeric' });
+  } catch {
+    return String(dateInput).split('T')[0];
+  }
+}
 
 export default function ClientDetailView({ client: initialClient, onBack, onUpdateClient, onCreateRoutine }) {
   const [client, setClient] = useState(initialClient);
@@ -75,6 +155,8 @@ export default function ClientDetailView({ client: initialClient, onBack, onUpda
   const [routineStartDate, setRoutineStartDate] = useState(null);
   const [weeklySessions, setWeeklySessions] = useState([]);
   const [totalSessions, setTotalSessions] = useState([]);
+  const [sessionLogs, setSessionLogs] = useState([]);
+  const [viewedWeek, setViewedWeek] = useState(1);
   const [clientAppointments, setClientAppointments] = useState([]);
   const [payments, setPayments] = useState([]);
   const [membershipPlans, setMembershipPlans] = useState([]);
@@ -143,7 +225,7 @@ export default function ClientDetailView({ client: initialClient, onBack, onUpda
 
   const loadClientData = async (clientId) => {
     try {
-      const [evals, rout, pays, exList, allRoutines, weekSessions, sessionsList, appointmentsList, medRec, mPlans] = await Promise.all([
+      const [evals, rout, pays, exList, allRoutines, weekSessions, sessionsList, clientSessionLogs, appointmentsList, medRec, mPlans] = await Promise.all([
         dataService.getEvaluations(clientId),
         dataService.getRoutineForClient(clientId),
         dataService.getPayments(clientId),
@@ -151,6 +233,7 @@ export default function ClientDetailView({ client: initialClient, onBack, onUpda
         dataService.getRoutines(),
         dataService.getWeeklySessionsForClient(clientId, new Date()),
         dataService.getTrainingSessionsForClient(clientId),
+        dataService.getClientSessionLogs(clientId),
         dataService.getAppointments(),
         dataService.getMedicalRecord(clientId),
         dataService.getMembershipPlans()
@@ -163,6 +246,7 @@ export default function ClientDetailView({ client: initialClient, onBack, onUpda
       setLibraryRoutines(allRoutines || []);
       setWeeklySessions(Array.isArray(weekSessions) ? weekSessions : (weekSessions?.sessions || []));
       setTotalSessions(sessionsList || []);
+      setSessionLogs(Array.isArray(clientSessionLogs) ? clientSessionLogs : []);
       setMedicalRecord(medRec || null);
       setMembershipPlans(mPlans || []);
 
@@ -173,7 +257,7 @@ export default function ClientDetailView({ client: initialClient, onBack, onUpda
       );
       setClientAppointments(clientApts);
 
-      const sDate = client?.fecha_inicio_rutina || (await dataService.getRoutineStartDate(clientId));
+      const sDate = client?.fecha_inicio_rutina || client?.fecha_inicio || (await dataService.getRoutineStartDate(clientId));
       setRoutineStartDate(sDate);
       
       setPayments(pays || []);
@@ -445,17 +529,436 @@ export default function ClientDetailView({ client: initialClient, onBack, onUpda
   const cleanPhone = (client?.telefono || '').replace(/[^0-9]/g, '');
   const whatsappUrl = `https://wa.me/${cleanPhone}?text=Hola%20${encodeURIComponent(client?.nombre_completo || '')},%20te%20escribo%20desde%20Esteban%20Correa%20Personal%20Trainer.`;
 
-  const targetFrequency = routine?.dias_por_semana || (routine?.dias ? routine.dias.length : null) || client?.dias_por_semana || 3;
-  const completedThisWeek = Array.isArray(weeklySessions) ? weeklySessions.length : 0;
-  const progressPercent = Math.min(100, Math.round((completedThisWeek / (targetFrequency || 1)) * 100));
-  const completedDaysNames = Array.isArray(weeklySessions)
-    ? [...new Set(weeklySessions.map(s => s.nombre_dia || s.dia_rutina).filter(Boolean))]
-    : [];
+  const routineTotalWeeks = routine?.total_weeks || 1;
 
-  const getProgressBarColor = () => {
-    if (completedThisWeek >= targetFrequency && targetFrequency > 0) return 'bg-emerald-500';
-    if (completedThisWeek > 0) return 'bg-amber-500';
+  // 1. Calcular número de semana actual del plan según fecha de inicio de la rutina activa
+  const currentPlanWeek = useMemo(() => {
+    if (!routineStartDate) return 1;
+    return computePlanWeekNumber(
+      routineStartDate,
+      new Date(),
+      routineTotalWeeks > 1 ? routineTotalWeeks : null
+    );
+  }, [routineStartDate, routineTotalWeeks]);
+
+  const maxNavigableWeek = Math.max(currentPlanWeek, routineTotalWeeks, 1);
+  const showWeekNavigation = maxNavigableWeek > 1;
+
+  useEffect(() => {
+    setViewedWeek(currentPlanWeek);
+  }, [client?.id, routine?.id, currentPlanWeek]);
+
+  const activeViewedWeek = Math.min(Math.max(1, viewedWeek), maxNavigableWeek);
+  const isViewingCurrentWeek = activeViewedWeek === currentPlanWeek;
+
+  // Filtrar session_logs que correspondan a la rutina activa (o legados sin routine_id)
+  const activeRoutineSessionLogs = useMemo(() => {
+    return (sessionLogs || []).filter((sess) => {
+      if (!sess || !sess.fecha) return false;
+      const meta = parseSessionMeta(sess);
+      if (meta.routineId && routine?.id && String(meta.routineId) !== String(routine.id)) {
+        return false;
+      }
+      return true;
+    });
+  }, [sessionLogs, routine?.id]);
+
+  // Obtener lista de días de la rutina para una semana específica
+  const getDaysForWeek = useCallback((targetWeek) => {
+    if (routine?.dias && routine.dias.length > 0) {
+      if (routineTotalWeeks > 1) {
+        const filtered = routine.dias.filter(d => (d.week_number || 1) === targetWeek);
+        if (filtered.length > 0) return filtered;
+      }
+      return routine.dias;
+    }
+    const fallbackCount = routine?.dias_por_semana || client?.dias_por_semana || 3;
+    return Array.from({ length: fallbackCount }, (_, idx) => ({
+      id: `dia-${idx + 1}`,
+      dia: `Día ${idx + 1}`,
+      ejercicios: []
+    }));
+  }, [routine, routineTotalWeeks, client?.dias_por_semana]);
+
+  // Cruzar un registro de session_logs con el índice de día (day_index / dia_numero)
+  const matchSessionToDayIndex = useCallback((sess, daysList, targetWeek) => {
+    if (!sess || !Array.isArray(daysList) || daysList.length === 0) return null;
+    const meta = parseSessionMeta(sess);
+
+    const extractDayNumber = (label) => {
+      const m = normalizeMatchText(label).match(/dia\s*(\d+)/);
+      if (!m) return null;
+      const n = parseInt(m[1], 10);
+      return (!isNaN(n) && n >= 1 && n <= daysList.length) ? n : null;
+    };
+
+    const matchesDayLabel = (rawLabel, dia, idx) => {
+      const norm = normalizeMatchText(rawLabel);
+      if (!norm) return false;
+      const dayId = dia.id ? normalizeMatchText(dia.id) : '';
+      const fallbackId = `dia-${idx + 1}`;
+      const dayNameNorm = normalizeMatchText(dia.dia || `Día ${idx + 1}`);
+      const dayLabelNorm = `dia ${idx + 1}`;
+      const dayWeekRaw = dia.dia_semana || (dia.dia?.includes('(') ? dia.dia.split('(')[1].split(')')[0] : dia.dia?.split(':')[0]) || '';
+      const dayWeekNorm = normalizeMatchText(dayWeekRaw);
+
+      if (
+        (dayId && norm === dayId) ||
+        norm === fallbackId ||
+        norm === dayNameNorm ||
+        norm === dayLabelNorm ||
+        (dayWeekNorm && norm === dayWeekNorm) ||
+        (dayNameNorm && norm.includes(dayNameNorm)) ||
+        norm.includes(dayLabelNorm)
+      ) {
+        return true;
+      }
+      const extracted = extractDayNumber(norm);
+      return extracted === idx + 1;
+    };
+
+    // Tier 1: coincidencia exacta por routine_day_id o nombre_dia
+    if (meta.routineDayId) {
+      const idx = daysList.findIndex((d, i) =>
+        (d.id && String(d.id) === meta.routineDayId) || `dia-${i + 1}` === meta.routineDayId
+      );
+      if (idx !== -1) return idx;
+    }
+
+    if (meta.dayName) {
+      const idx = daysList.findIndex((d, i) => matchesDayLabel(meta.dayName, d, i));
+      if (idx !== -1) return idx;
+    }
+
+    // Tier 2 (legado): emparejar con training_sessions de la misma fecha local
+    const sessDateKey = getLocalDateKey(sess.fecha);
+    const sameDateTs = (totalSessions || []).filter((ts) => {
+      if (!ts || ts.completada === false) return false;
+      if (routineTotalWeeks > 1 && ts.week_number && Number(ts.week_number) !== targetWeek) return false;
+      return getLocalDateKey(ts.fecha || ts.created_at) === sessDateKey;
+    });
+
+    for (const ts of sameDateTs) {
+      if (ts.routine_day_id) {
+        const idx = daysList.findIndex((d, i) =>
+          (d.id && String(d.id) === String(ts.routine_day_id)) || `dia-${i + 1}` === String(ts.routine_day_id)
+        );
+        if (idx !== -1) return idx;
+      }
+      const tsLabel = ts.nombre_dia || ts.dia_rutina;
+      if (tsLabel) {
+        const idx = daysList.findIndex((d, i) => matchesDayLabel(tsLabel, d, i));
+        if (idx !== -1) return idx;
+      }
+    }
+
+    // Tier 3 (legado): superposición de ejercicios realizados con los días de esa semana
+    const loggedExNames = Array.from(new Set(
+      normalizeSessionExerciseLogs(sess.session_exercise_logs || [])
+        .map(l => normalizeMatchText(l.exercise_name))
+        .filter(Boolean)
+    ));
+    if (loggedExNames.length > 0) {
+      const scores = daysList.map((d) => {
+        const exSet = new Set(
+          (d?.ejercicios || [])
+            .map(ex => normalizeMatchText(ex?.exercise?.nombre || ex?.nombre))
+            .filter(Boolean)
+        );
+        if (exSet.size === 0) return 0;
+        const hits = loggedExNames.filter(name => exSet.has(name)).length;
+        return hits / loggedExNames.length;
+      });
+      const maxScore = Math.max(...scores);
+      const bestIndices = scores.map((s, idx) => (s === maxScore && s >= 0.6 ? idx : -1)).filter(idx => idx !== -1);
+      if (bestIndices.length === 1) {
+        return bestIndices[0];
+      }
+    }
+
+    return null;
+  }, [totalSessions, routineTotalWeeks]);
+
+  // Determinar a qué número de semana pertenece un session_log
+  const resolveWeekNumberForSession = useCallback((sess) => {
+    if (!sess?.fecha) return 1;
+    const meta = parseSessionMeta(sess);
+    if (routineTotalWeeks > 1) {
+      if (meta.hasExplicitMeta || (meta.weekNumber && meta.weekNumber > 1)) {
+        return Math.min(Math.max(1, meta.weekNumber || 1), routineTotalWeeks);
+      }
+      if (routineStartDate) {
+        return computePlanWeekNumber(routineStartDate, new Date(sess.fecha), routineTotalWeeks);
+      }
+      return meta.weekNumber || 1;
+    }
+
+    // Rutina semanal: calcular semana relativa por calendario (lunes a domingo) frente a la semana actual
+    const sessMs = new Date(sess.fecha).getTime();
+    if (!isNaN(sessMs)) {
+      const currentRange = getCalendarWeekRangeForOffset(0);
+      if (sessMs >= currentRange.startMs && sessMs <= currentRange.endMs) {
+        return currentPlanWeek;
+      }
+      const diffWeeks = Math.floor((sessMs - currentRange.startMs) / (7 * 24 * 60 * 60 * 1000));
+      return Math.max(1, currentPlanWeek + diffWeeks);
+    }
+    return currentPlanWeek;
+  }, [routineTotalWeeks, routineStartDate, currentPlanWeek]);
+
+  // Calcular progreso detallado de la semana seleccionada (pills por día, porcentaje y última sesión)
+  const viewedWeekProgress = useMemo(() => {
+    const daysList = getDaysForWeek(activeViewedWeek);
+    const weekOffset = activeViewedWeek - currentPlanWeek;
+    const weekRange = getCalendarWeekRangeForOffset(weekOffset);
+
+    const sessionsInWeek = activeRoutineSessionLogs.filter((sess) => {
+      const sessMs = new Date(sess.fecha).getTime();
+      if (isNaN(sessMs)) return false;
+
+      if (routineTotalWeeks > 1) {
+        const sessWeek = resolveWeekNumberForSession(sess);
+        return sessWeek === activeViewedWeek;
+      }
+
+      // Plan semanal: filtrar estrictamente por lunes a domingo de la semana visualizada
+      return sessMs >= weekRange.startMs && sessMs <= weekRange.endMs;
+    });
+
+    // Mapear cada día (dayIndex) con su sesión finalizada en esta semana
+    const matchedByDayIndex = new Map();
+    let latestSessionInWeek = null;
+
+    sessionsInWeek.forEach((sess) => {
+      const matchedIdx = matchSessionToDayIndex(sess, daysList, activeViewedWeek);
+      if (!latestSessionInWeek) {
+        const meta = parseSessionMeta(sess);
+        latestSessionInWeek = {
+          session: sess,
+          weekNumber: activeViewedWeek,
+          dayIndex: matchedIdx,
+          dayLabel: matchedIdx !== null
+            ? `Día ${matchedIdx + 1}`
+            : (meta.dayName || 'Sesión'),
+          dateFull: formatFullShortDate(sess.fecha)
+        };
+      }
+      if (matchedIdx !== null && !matchedByDayIndex.has(matchedIdx)) {
+        matchedByDayIndex.set(matchedIdx, sess);
+      }
+    });
+
+    const dayPills = daysList.map((dia, idx) => {
+      const matchedSess = matchedByDayIndex.get(idx) || null;
+      return {
+        dayIndex: idx,
+        dayNumber: idx + 1,
+        shortLabel: `Día ${idx + 1}`,
+        fullTitle: dia.dia || `Día ${idx + 1}`,
+        completed: Boolean(matchedSess),
+        session: matchedSess,
+        dateShort: matchedSess ? formatShortDayMonth(matchedSess.fecha) : null,
+        dateFull: matchedSess ? formatFullShortDate(matchedSess.fecha) : null
+      };
+    });
+
+    const totalDays = dayPills.length;
+    const completedDays = dayPills.filter(p => p.completed).length;
+    const percent = totalDays > 0 ? Math.min(100, Math.round((completedDays / totalDays) * 100)) : 0;
+
+    return {
+      weekNumber: activeViewedWeek,
+      weekRange,
+      dayPills,
+      completedDays,
+      totalDays,
+      percent,
+      latestSessionInWeek
+    };
+  }, [
+    activeViewedWeek,
+    currentPlanWeek,
+    activeRoutineSessionLogs,
+    routineTotalWeeks,
+    getDaysForWeek,
+    matchSessionToDayIndex,
+    resolveWeekNumberForSession
+  ]);
+
+  // Última sesión registrada global del alumno (referencia rápida si todavía no entrenó en la semana actual)
+  const latestOverallSessionInfo = useMemo(() => {
+    const latest = activeRoutineSessionLogs[0];
+    if (!latest || !latest.fecha) return null;
+    const weekNumber = resolveWeekNumberForSession(latest);
+    const daysList = getDaysForWeek(weekNumber);
+    const matchedIdx = matchSessionToDayIndex(latest, daysList, weekNumber);
+    const meta = parseSessionMeta(latest);
+    return {
+      session: latest,
+      weekNumber,
+      dayIndex: matchedIdx,
+      dayLabel: matchedIdx !== null ? `Día ${matchedIdx + 1}` : (meta.dayName || 'Sesión'),
+      dateFull: formatFullShortDate(latest.fecha)
+    };
+  }, [activeRoutineSessionLogs, resolveWeekNumberForSession, getDaysForWeek, matchSessionToDayIndex]);
+
+  const getViewedProgressBarColor = () => {
+    if (viewedWeekProgress.completedDays >= viewedWeekProgress.totalDays && viewedWeekProgress.totalDays > 0) {
+      return 'bg-emerald-500';
+    }
+    if (viewedWeekProgress.completedDays > 0) return 'bg-amber-500';
     return 'bg-gray-600';
+  };
+
+  const renderRoutineProgressCard = () => {
+    const { weekNumber, dayPills, completedDays, totalDays, percent, latestSessionInWeek } = viewedWeekProgress;
+
+    return (
+      <div className="p-4 rounded-xl bg-dark-900 border border-dark-700 space-y-3.5 shadow-md">
+        {/* Encabezado: Título + Fecha inicio | Badge Semana (con flechas < >) + Progreso X / Y días */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-dark-750 pb-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-brand/10 border border-brand/25 flex items-center justify-center text-brand-light shrink-0">
+              <TrendingUp className="w-4 h-4" />
+            </div>
+            <div>
+              <h4 className="text-xs font-bold uppercase tracking-wider text-gray-300">Progreso de Rutina</h4>
+              <p className="text-xs text-gray-400">
+                {routineStartDate ? (
+                  <span className="text-emerald-400 font-semibold">
+                    Inició el plan: {formatFriendlyDate(routineStartDate)}
+                  </span>
+                ) : (
+                  <span className="text-amber-400 font-semibold">
+                    Pendiente de inicio
+                  </span>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center sm:justify-end gap-2">
+            {/* Selector compacto de semana (< Semana X >) */}
+            <div className="inline-flex items-center gap-1">
+              {showWeekNavigation && (
+                <button
+                  type="button"
+                  disabled={activeViewedWeek <= 1}
+                  onClick={() => setViewedWeek(w => Math.max(1, w - 1))}
+                  title="Ver semana anterior"
+                  aria-label="Semana anterior"
+                  className="w-7 h-7 rounded-lg bg-dark-950 hover:bg-dark-800 border border-dark-700 text-gray-300 hover:text-white flex items-center justify-center transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              <span className={`px-2.5 py-1 rounded-lg text-[11px] font-black border inline-flex items-center gap-1.5 ${
+                isViewingCurrentWeek
+                  ? 'bg-brand/15 border-brand/40 text-brand-light'
+                  : 'bg-dark-850 border-dark-600 text-gray-200'
+              }`}>
+                <Calendar className="w-3 h-3 shrink-0" />
+                <span>
+                  {isViewingCurrentWeek
+                    ? `Semana ${weekNumber} en curso`
+                    : `Semana ${weekNumber}`}
+                </span>
+              </span>
+
+              {showWeekNavigation && (
+                <button
+                  type="button"
+                  disabled={activeViewedWeek >= maxNavigableWeek}
+                  onClick={() => setViewedWeek(w => Math.min(maxNavigableWeek, w + 1))}
+                  title="Ver semana siguiente"
+                  aria-label="Semana siguiente"
+                  className="w-7 h-7 rounded-lg bg-dark-950 hover:bg-dark-800 border border-dark-700 text-gray-300 hover:text-white flex items-center justify-center transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <span className="text-xs font-bold text-white bg-dark-950/80 border border-dark-700/80 px-2.5 py-1 rounded-lg">
+              {completedDays} / {totalDays} días completados
+              <span className="text-gray-400 font-semibold ml-1">({percent}%)</span>
+            </span>
+          </div>
+        </div>
+
+        {/* Indicador por Día (Pills horizontales: Día 1, Día 2, Día 3...) */}
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {dayPills.map((pill) => (
+            <span
+              key={pill.dayNumber}
+              title={
+                pill.completed
+                  ? `${pill.fullTitle} — Completado el ${pill.dateFull}`
+                  : `${pill.fullTitle} — Pendiente`
+              }
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border inline-flex items-center gap-1.5 transition-colors ${
+                pill.completed
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 shadow-sm'
+                  : 'bg-dark-950/70 border-dark-700/80 text-gray-400'
+              }`}
+            >
+              {pill.completed && <Check className="w-3 h-3 text-emerald-400 stroke-[3]" />}
+              <span>{pill.shortLabel}</span>
+              {pill.completed && pill.dateShort && (
+                <span className="text-[10px] font-semibold text-emerald-400/80">
+                  {pill.dateShort}
+                </span>
+              )}
+            </span>
+          ))}
+        </div>
+
+        {/* Barra de Progreso */}
+        <div className="space-y-1.5">
+          <div className="w-full bg-dark-800 border border-dark-700/60 rounded-full h-2.5 overflow-hidden">
+            <div
+              className={`h-2.5 rounded-full transition-all duration-500 ${getViewedProgressBarColor()}`}
+              style={{ width: `${percent}%` }}
+            />
+          </div>
+        </div>
+
+        {/* Última actividad */}
+        <div className="pt-0.5 text-xs space-y-1">
+          {latestSessionInWeek ? (
+            <p className="text-gray-300 flex items-center gap-1.5 flex-wrap">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="text-gray-400 font-medium">Última sesión completada:</span>
+              <span className="text-emerald-400 font-bold">
+                Semana {latestSessionInWeek.weekNumber} · {latestSessionInWeek.dayLabel}
+              </span>
+              <span className="text-gray-400">({latestSessionInWeek.dateFull})</span>
+            </p>
+          ) : (
+            <div className="space-y-1">
+              <p className="text-gray-400 italic flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                <span>
+                  {isViewingCurrentWeek
+                    ? `Sin sesiones registradas esta semana (Semana ${weekNumber})`
+                    : `Sin sesiones registradas en Semana ${weekNumber}`}
+                </span>
+              </p>
+              {latestOverallSessionInfo && (
+                <p className="text-[11px] text-gray-400 flex items-center gap-1.5 flex-wrap pl-5">
+                  <span>Última sesión completada:</span>
+                  <span className="text-gray-200 font-semibold">
+                    Semana {latestOverallSessionInfo.weekNumber} · {latestOverallSessionInfo.dayLabel}
+                  </span>
+                  <span className="text-gray-500">({latestOverallSessionInfo.dateFull})</span>
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -841,62 +1344,7 @@ export default function ClientDetailView({ client: initialClient, onBack, onUpda
             </div>
 
             {/* BLOQUE PROGRESO DE RUTINA (RESUMEN) */}
-            <div className="p-4 rounded-xl bg-dark-900 border border-dark-700 space-y-3.5 shadow-md">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-dark-750 pb-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-brand/10 border border-brand/25 flex items-center justify-center text-brand-light">
-                    <TrendingUp className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-gray-300">Progreso de Rutina</h4>
-                    <p className="text-xs text-gray-400">
-                      {routineStartDate ? (
-                        <span className="text-emerald-400 font-semibold">
-                          Inició el plan: {formatFriendlyDate(routineStartDate)}
-                        </span>
-                      ) : (
-                        <span className="text-amber-400 font-semibold">
-                          Pendiente de inicio
-                        </span>
-                      )}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="text-left sm:text-right">
-                  <span className="text-xs font-bold text-white">
-                    Plan semanal: {completedThisWeek} / {targetFrequency} días
-                  </span>
-                  <span className="text-[11px] text-gray-400 block">
-                    Semana en curso ({progressPercent}%)
-                  </span>
-                </div>
-              </div>
-
-              {/* Barra de Progreso */}
-              <div className="space-y-1.5">
-                <div className="w-full bg-gray-700 rounded-full h-2.5 overflow-hidden">
-                  <div
-                    className={`h-2.5 rounded-full transition-all duration-500 ${getProgressBarColor()}`}
-                    style={{ width: `${progressPercent}%` }}
-                  />
-                </div>
-              </div>
-
-              {/* Lista rápida de días específicos completados esta semana */}
-              <div className="pt-1 text-xs">
-                {completedDaysNames.length > 0 ? (
-                  <p className="text-gray-300">
-                    <strong className="text-gray-400 font-semibold">Completó: </strong>
-                    <span className="text-emerald-400 font-bold">{completedDaysNames.join(', ')}</span>
-                  </p>
-                ) : (
-                  <p className="text-gray-400 italic">
-                    Completó: Sin sesiones registradas esta semana (lunes a domingo).
-                  </p>
-                )}
-              </div>
-            </div>
+            {renderRoutineProgressCard()}
           </div>
         )}
 
@@ -1024,76 +1472,7 @@ export default function ClientDetailView({ client: initialClient, onBack, onUpda
               </div>
 
               {/* BLOQUE PROGRESO DE RUTINA */}
-              <div className="p-4 rounded-xl bg-dark-900 border border-dark-700 space-y-3.5 shadow-md">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-dark-750 pb-3">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-8 h-8 rounded-lg bg-brand/10 border border-brand/25 flex items-center justify-center text-brand-light">
-                      <TrendingUp className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <h4 className="text-xs font-bold uppercase tracking-wider text-gray-300">Progreso de Rutina</h4>
-                      <p className="text-xs text-gray-400">
-                        {routineStartDate ? (
-                          <span className="text-emerald-400 font-semibold">
-                            Inició el plan: {formatFriendlyDate(routineStartDate)}
-                          </span>
-                        ) : (
-                          <span className="text-amber-400 font-semibold">
-                            Pendiente de inicio
-                          </span>
-                        )}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="text-left sm:text-right">
-                    <span className="text-xs font-bold text-white">
-                      Plan semanal: {completedThisWeek} / {targetFrequency} días
-                    </span>
-                    <span className="text-[11px] text-gray-400 block">
-                      Semana en curso ({progressPercent}%)
-                    </span>
-                  </div>
-                </div>
-
-                {/* Barra de Progreso */}
-                <div className="space-y-1.5">
-                  <div className="w-full bg-gray-700 rounded-full h-2.5 overflow-hidden">
-                    <div
-                      className={`h-2.5 rounded-full transition-all duration-500 ${getProgressBarColor()}`}
-                      style={{ width: `${progressPercent}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Lista rápida de días específicos completados esta semana */}
-                <div className="pt-1 text-xs space-y-2">
-                  {completedDaysNames.length > 0 ? (
-                    <>
-                      <p className="text-gray-300">
-                        <strong className="text-gray-400 font-semibold">Completó: </strong>
-                        <span className="text-emerald-400 font-bold">{completedDaysNames.join(', ')}</span>
-                      </p>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {weeklySessions.map((s, idx) => (
-                          <span
-                            key={s.id || idx}
-                            className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-bold text-[11px] flex items-center gap-1"
-                          >
-                            <span>✓</span>
-                            <span>{s.nombre_dia || s.dia_rutina || `Día ${idx + 1}`}</span>
-                            <span className="text-[10px] text-emerald-400/80">({(s.fecha || '').split('T')[0]})</span>
-                          </span>
-                        ))}
-                      </div>
-                    </>
-                  ) : (
-                    <p className="text-gray-400 italic">
-                      Completó: Sin sesiones registradas esta semana (lunes a domingo).
-                    </p>
-                  )}
-                </div>
-              </div>
+              {renderRoutineProgressCard()}
 
               <div className="space-y-4">
                 {routine.dias.map((dia, dIdx) => (
