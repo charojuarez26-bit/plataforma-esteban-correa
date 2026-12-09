@@ -6,6 +6,11 @@ import {
   DEFAULT_PLANS,
   DEFAULT_MEMBERSHIP_PLANS
 } from '../utils/paymentUtils';
+import {
+  normalizeSessionExerciseLogs,
+  parseOptionalWeight,
+  parseOptionalInt
+} from '../utils/routineGroupUtils';
 
 export const MEMBERSHIP_PLAN_IDS = {
   'Presencial': '12dc754e-4262-4171-9f6c-6669b853af70',
@@ -120,6 +125,91 @@ export function isExerciseLogCompleted(log) {
     return false;
   }
   return true;
+}
+
+export function normalizeExerciseLookupKey(name) {
+  return String(name || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+function formatShortDayMonthForMark(dateInput) {
+  if (!dateInput) return '';
+  try {
+    const d = new Date(dateInput);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Arma un diccionario { [normalizedExerciseName]: { sessionId, fecha, dateShort, sets: [{ weight, reps, bajadas }] } }
+ * con el ÚLTIMO registro completado (válido) de cada ejercicio a partir de sesiones ordenadas de la más reciente a la más antigua.
+ */
+export function buildLastExerciseMarksMap(sessions = [], targetNormSet = null) {
+  const result = {};
+  if (!Array.isArray(sessions) || sessions.length === 0) return result;
+
+  const sorted = [...sessions].sort(
+    (a, b) => new Date(b?.fecha || 0).getTime() - new Date(a?.fecha || 0).getTime()
+  );
+
+  for (const sess of sorted) {
+    if (!sess || !Array.isArray(sess.session_exercise_logs) || sess.session_exercise_logs.length === 0) {
+      continue;
+    }
+
+    // Normaliza JSONB bajadas + filas fallback [DROP S#]
+    const normalizedRows = normalizeSessionExerciseLogs(sess.session_exercise_logs);
+    const groupedByExercise = new Map();
+
+    normalizedRows.forEach((row) => {
+      if (!isExerciseLogCompleted(row)) return;
+      const exKey = normalizeExerciseLookupKey(row.exercise_name);
+      if (!exKey) return;
+      if (targetNormSet && !targetNormSet.has(exKey)) return;
+      if (result[exKey]) return;
+
+      const weight = parseOptionalWeight(row.actual_weight);
+      const reps = parseOptionalInt(row.actual_reps);
+      const bajadas = Array.isArray(row.bajadas)
+        ? row.bajadas
+            .map(b => ({
+              peso: parseOptionalWeight(b?.peso ?? b?.weight),
+              reps: parseOptionalInt(b?.reps ?? b?.repeticiones)
+            }))
+            .filter(b => b.peso !== null || b.reps !== null)
+        : [];
+
+      // Ignorar filas sin ninguna métrica válida
+      if (weight === null && reps === null && bajadas.length === 0) return;
+
+      if (!groupedByExercise.has(exKey)) groupedByExercise.set(exKey, []);
+      groupedByExercise.get(exKey).push({ weight, reps, bajadas });
+    });
+
+    groupedByExercise.forEach((validSets, exKey) => {
+      if (validSets.length > 0 && !result[exKey]) {
+        result[exKey] = {
+          sessionId: sess.id,
+          fecha: sess.fecha,
+          dateShort: formatShortDayMonthForMark(sess.fecha),
+          sets: validSets
+        };
+      }
+    });
+
+    // Corte temprano si ya encontramos la última marca de todos los ejercicios pedidos
+    if (targetNormSet && Object.keys(result).length >= targetNormSet.size) {
+      break;
+    }
+  }
+
+  return result;
 }
 
 const VALID_DIFFICULTIES = new Set(['suave', 'normal', 'duro']);
@@ -3233,6 +3323,77 @@ export const dataService = {
     return (Array.isArray(localLogs) ? localLogs : [])
       .map(enrichSessionLogMeta)
       .sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
+  },
+
+  async getLastExerciseMarks(clientId, exerciseNames = []) {
+    if (!clientId || !Array.isArray(exerciseNames) || exerciseNames.length === 0) {
+      return {};
+    }
+
+    const cleanNames = Array.from(
+      new Set(
+        exerciseNames
+          .map(n => String(n || '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (cleanNames.length === 0) return {};
+
+    const targetNormSet = new Set(cleanNames.map(normalizeExerciseLookupKey));
+
+    // Incluir variantes fallback `[DROP S1..S6]` en la misma consulta única .in(...)
+    const candidateNames = [];
+    cleanNames.forEach((name) => {
+      candidateNames.push(name);
+      for (let s = 1; s <= 6; s++) {
+        candidateNames.push(`${name} [DROP S${s}]`);
+      }
+    });
+
+    try {
+      const { data, error } = await withAuthRetry(() =>
+        supabase
+          .from('session_exercise_logs')
+          .select('*, session_logs!inner(id, client_id, fecha)')
+          .eq('session_logs.client_id', clientId)
+          .in('exercise_name', candidateNames)
+      );
+
+      if (!error && Array.isArray(data)) {
+        // Agrupar filas por session_log_id y ordenar de la sesión más reciente a la más antigua
+        const sessionsMap = new Map();
+        data.forEach((row) => {
+          const sLog = Array.isArray(row.session_logs) ? row.session_logs[0] : row.session_logs;
+          const sid = row.session_log_id || sLog?.id;
+          const fecha = sLog?.fecha || row.created_at || null;
+          if (!sid || !fecha) return;
+          if (!sessionsMap.has(sid)) {
+            sessionsMap.set(sid, {
+              id: sid,
+              fecha,
+              session_exercise_logs: []
+            });
+          }
+          sessionsMap.get(sid).session_exercise_logs.push(row);
+        });
+
+        const sortedSessions = Array.from(sessionsMap.values()).sort(
+          (a, b) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime()
+        );
+
+        return buildLastExerciseMarksMap(sortedSessions, targetNormSet);
+      }
+    } catch (err) {
+      console.warn('[DataService] Error en consulta optimizada getLastExerciseMarks, usando fallback:', err);
+    }
+
+    // Fallback seguro usando getClientSessionLogs (incluye respaldo localStorage si hay error de red)
+    try {
+      const fallbackSessions = await this.getClientSessionLogs(clientId);
+      return buildLastExerciseMarksMap(fallbackSessions, targetNormSet);
+    } catch {
+      return {};
+    }
   },
 
   async getRecentSessionFeedbacks(limit = 6) {

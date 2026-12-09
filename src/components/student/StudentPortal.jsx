@@ -42,7 +42,8 @@ import {
   XCircle,
   Link2,
   Plus,
-  TrendingDown
+  TrendingDown,
+  History
 } from 'lucide-react';
 import { toPng, toBlob } from 'html-to-image';
 import WorkoutShareStory from './WorkoutShareStory';
@@ -57,7 +58,15 @@ import {
   Tooltip, 
   ResponsiveContainer 
 } from 'recharts';
-import { dataService, isExerciseLogCompleted, parseSessionFeedback, parseSessionMeta, getDifficultyBadgeConfig } from '../../services/dataService';
+import {
+  dataService,
+  isExerciseLogCompleted,
+  parseSessionFeedback,
+  parseSessionMeta,
+  getDifficultyBadgeConfig,
+  normalizeExerciseLookupKey,
+  buildLastExerciseMarksMap
+} from '../../services/dataService';
 import {
   groupExercisesBySuperset,
   parseOptionalWeight,
@@ -229,6 +238,7 @@ export default function StudentPortal({ student, onLogout }) {
   const [trainingSessions, setTrainingSessions] = useState([]);
   const [studentSessionLogs, setStudentSessionLogs] = useState([]);
   const [hasLoadedSessionLogs, setHasLoadedSessionLogs] = useState(false);
+  const [lastExerciseMarks, setLastExerciseMarks] = useState({});
   const [selectedExerciseForModal, setSelectedExerciseForModal] = useState(null);
 
   // Ficha Médica y de Salud
@@ -1085,6 +1095,60 @@ export default function StudentPortal({ student, onLogout }) {
       setShowIncompleteWarningModal(false);
     }
   }, [isReadOnly]);
+
+  // Nombres únicos de los ejercicios del día actual (clave estable para evitar re-fetches innecesarios)
+  const dayExerciseNames = useMemo(() => {
+    const list = currentDay?.ejercicios || [];
+    return Array.from(
+      new Set(
+        list
+          .map(item => String(item?.exercise?.nombre || item?.nombre || '').trim())
+          .filter(Boolean)
+      )
+    );
+  }, [currentDay]);
+
+  const dayExerciseNamesKey = dayExerciseNames.join('||');
+
+  // Consulta optimizada en UNA sola llamada (session_exercise_logs con .in) para la última marca de cada ejercicio
+  // Solo se ejecuta cuando el día NO está en modo solo lectura
+  useEffect(() => {
+    if (activeSection !== 'routine' || isReadOnly || !activeStudentId || dayExerciseNames.length === 0) {
+      if (isReadOnly) setLastExerciseMarks({});
+      return;
+    }
+
+    let isCancelled = false;
+
+    const fetchPreviousMarks = async () => {
+      try {
+        const marks = await dataService.getLastExerciseMarks(activeStudentId, dayExerciseNames);
+        if (!isCancelled) {
+          setLastExerciseMarks(marks || {});
+        }
+      } catch (err) {
+        console.warn('[StudentPortal] Error cargando última marca por ejercicio:', err);
+      }
+    };
+
+    fetchPreviousMarks();
+    return () => {
+      isCancelled = true;
+    };
+  }, [activeSection, isReadOnly, activeStudentId, dayExerciseNamesKey]);
+
+  // Combina la consulta optimizada con cualquier coincidencia insensible a mayúsculas ya presente en studentSessionLogs
+  const effectiveLastExerciseMarks = useMemo(() => {
+    if (isReadOnly || dayExerciseNames.length === 0) return {};
+    const targetNormSet = new Set(dayExerciseNames.map(normalizeExerciseLookupKey));
+    const fallbackMarks = Array.isArray(studentSessionLogs) && studentSessionLogs.length > 0
+      ? buildLastExerciseMarksMap(studentSessionLogs, targetNormSet)
+      : {};
+    return {
+      ...fallbackMarks,
+      ...lastExerciseMarks
+    };
+  }, [isReadOnly, dayExerciseNames, studentSessionLogs, lastExerciseMarks]);
 
   useEffect(() => {
     if (routine) {
@@ -2634,6 +2698,31 @@ export default function StudentPortal({ student, onLogout }) {
                       ? (isSessionCompleted ? (readOnlyEx?.actualIntensity || '') : '')
                       : (exerciseLogs[`${exKey}_actual_intensity`] ?? exerciseLogs[`${exKey}_intensity`] ?? '');
 
+                    // Última marca registrada de este ejercicio en una sesión anterior (solo si NO está en modo solo lectura)
+                    const exLookupKey = normalizeExerciseLookupKey(item.exercise?.nombre || item.nombre);
+                    const prevMark = (!isReadOnly && exLookupKey)
+                      ? (effectiveLastExerciseMarks[exLookupKey] || null)
+                      : null;
+
+                    const formatPrevSetCompact = (setObj, idx) => {
+                      const wText = (setObj.weight !== null && setObj.weight !== undefined)
+                        ? `${setObj.weight}kg`
+                        : '- kg';
+                      const rText = (setObj.reps !== null && setObj.reps !== undefined)
+                        ? `×${setObj.reps}`
+                        : '';
+                      let summary = `S${idx + 1} ${wText}${rText}`;
+                      if (Array.isArray(setObj.bajadas) && setObj.bajadas.length > 0) {
+                        const dropsSummary = setObj.bajadas.map((b) => {
+                          const bw = (b.peso !== null && b.peso !== undefined) ? `${b.peso}kg` : '- kg';
+                          const br = (b.reps !== null && b.reps !== undefined) ? `×${b.reps}` : '';
+                          return `${bw}${br}`;
+                        }).join(', ');
+                        summary += ` (↓ ${dropsSummary})`;
+                      }
+                      return summary;
+                    };
+
                     // Columnas de parámetros: en superseries el descanso se muestra UNA sola vez al final del bloque
                     const paramGridCols = isInSuperset
                       ? (hasIntensity ? 'grid-cols-3' : 'grid-cols-2')
@@ -2677,6 +2766,21 @@ export default function StudentPortal({ student, onLogout }) {
                             )}
                           </div>
                         </div>
+
+                        {/* Referencia discreta de la sesión anterior (solo si existe registro previo y no está en solo lectura) */}
+                        {!isReadOnly && prevMark && prevMark.sets?.length > 0 && (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-start gap-1.5 text-[11px] leading-snug">
+                            <History className="w-3.5 h-3.5 text-amber-400/90 shrink-0 mt-0.5" />
+                            <p className="text-zinc-300 break-words min-w-0">
+                              <span className="font-bold text-amber-300/95">
+                                Última vez{prevMark.dateShort ? ` (${prevMark.dateShort})` : ''}:
+                              </span>{' '}
+                              <span className="font-medium text-zinc-300">
+                                {prevMark.sets.map((s, idx) => formatPrevSetCompact(s, idx)).join(' · ')}
+                              </span>
+                            </p>
+                          </div>
+                        )}
 
                         {/* Botón accesible para ver video de técnica y errores a evitar */}
                         <button
@@ -2791,6 +2895,18 @@ export default function StudentPortal({ student, onLogout }) {
                                 currentSetDrops = dropSets[`${exKey}-${sIdx}`] || [];
                               }
 
+                              const prevSetMark = !isReadOnly ? (prevMark?.sets?.[sIdx] || null) : null;
+                              const weightPlaceholder = isReadOnly
+                                ? '—'
+                                : (prevSetMark && prevSetMark.weight !== null && prevSetMark.weight !== undefined
+                                    ? String(prevSetMark.weight)
+                                    : (item.peso_sugerido ? `${item.peso_sugerido}` : 'kg'));
+                              const repsPlaceholder = isReadOnly
+                                ? '—'
+                                : (prevSetMark && prevSetMark.reps !== null && prevSetMark.reps !== undefined
+                                    ? String(prevSetMark.reps)
+                                    : (item.repeticiones ? `${item.repeticiones}` : 'reps'));
+
                               return (
                                 <div key={sIdx} className="space-y-1.5">
                                   <div
@@ -2829,7 +2945,7 @@ export default function StudentPortal({ student, onLogout }) {
                                         readOnly={isReadOnly}
                                         value={setPeso}
                                         onChange={(e) => updateExerciseLogField(`${exKey}_set_${sIdx}_peso`, e.target.value.replace(/[^0-9.,]/g, ''))}
-                                        placeholder={isReadOnly ? '—' : (item.peso_sugerido ? `${item.peso_sugerido}` : 'kg')}
+                                        placeholder={weightPlaceholder}
                                         className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-65 disabled:bg-dark-950/60 disabled:border-dark-800 disabled:text-gray-200 disabled:cursor-not-allowed transition-colors min-h-[38px]"
                                       />
                                     </div>
@@ -2844,7 +2960,7 @@ export default function StudentPortal({ student, onLogout }) {
                                         readOnly={isReadOnly}
                                         value={setReps}
                                         onChange={(e) => updateExerciseLogField(`${exKey}_set_${sIdx}_reps`, e.target.value.replace(/[^0-9]/g, ''))}
-                                        placeholder={isReadOnly ? '—' : (item.repeticiones ? `${item.repeticiones}` : 'reps')}
+                                        placeholder={repsPlaceholder}
                                         className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-65 disabled:bg-dark-950/60 disabled:border-dark-800 disabled:text-gray-200 disabled:cursor-not-allowed transition-colors min-h-[38px]"
                                       />
                                     </div>
