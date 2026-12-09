@@ -42,8 +42,7 @@ import {
   XCircle,
   Link2,
   Plus,
-  TrendingDown,
-  History
+  TrendingDown
 } from 'lucide-react';
 import { toPng, toBlob } from 'html-to-image';
 import WorkoutShareStory from './WorkoutShareStory';
@@ -2703,25 +2702,9 @@ export default function StudentPortal({ student, onLogout }) {
                     const prevMark = (!isReadOnly && exLookupKey)
                       ? (effectiveLastExerciseMarks[exLookupKey] || null)
                       : null;
-
-                    const formatPrevSetCompact = (setObj, idx) => {
-                      const wText = (setObj.weight !== null && setObj.weight !== undefined)
-                        ? `${setObj.weight}kg`
-                        : '- kg';
-                      const rText = (setObj.reps !== null && setObj.reps !== undefined)
-                        ? `×${setObj.reps}`
-                        : '';
-                      let summary = `S${idx + 1} ${wText}${rText}`;
-                      if (Array.isArray(setObj.bajadas) && setObj.bajadas.length > 0) {
-                        const dropsSummary = setObj.bajadas.map((b) => {
-                          const bw = (b.peso !== null && b.peso !== undefined) ? `${b.peso}kg` : '- kg';
-                          const br = (b.reps !== null && b.reps !== undefined) ? `×${b.reps}` : '';
-                          return `${bw}${br}`;
-                        }).join(', ');
-                        summary += ` (↓ ${dropsSummary})`;
-                      }
-                      return summary;
-                    };
+                    const prevDateLabel = prevMark?.dateShort
+                      ? prevMark.dateShort.replace(/^0/, '').replace(/\/0/, '/')
+                      : '';
 
                     // Columnas de parámetros: en superseries el descanso se muestra UNA sola vez al final del bloque
                     const paramGridCols = isInSuperset
@@ -2767,21 +2750,6 @@ export default function StudentPortal({ student, onLogout }) {
                           </div>
                         </div>
 
-                        {/* Referencia discreta de la sesión anterior (solo si existe registro previo y no está en solo lectura) */}
-                        {!isReadOnly && prevMark && prevMark.sets?.length > 0 && (
-                          <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-start gap-1.5 text-[11px] leading-snug">
-                            <History className="w-3.5 h-3.5 text-amber-400/90 shrink-0 mt-0.5" />
-                            <p className="text-zinc-300 break-words min-w-0">
-                              <span className="font-bold text-amber-300/95">
-                                Última vez{prevMark.dateShort ? ` (${prevMark.dateShort})` : ''}:
-                              </span>{' '}
-                              <span className="font-medium text-zinc-300">
-                                {prevMark.sets.map((s, idx) => formatPrevSetCompact(s, idx)).join(' · ')}
-                              </span>
-                            </p>
-                          </div>
-                        )}
-
                         {/* Botón accesible para ver video de técnica y errores a evitar */}
                         <button
                           type="button"
@@ -2813,7 +2781,7 @@ export default function StudentPortal({ student, onLogout }) {
                           )}
                           {hasIntensity && (
                             <div className="p-2 rounded-xl bg-dark-900 border border-amber-500/30">
-                              <span className="text-[10px] text-amber-400 font-bold block uppercase truncate">Intensidad Coach</span>
+                              <span className="text-[10px] tracking-tight text-amber-400 font-bold block">Intensidad</span>
                               <span className="font-black text-amber-300">{item.recommended_intensity || item.intensidad_recomendada}</span>
                             </div>
                           )}
@@ -2838,28 +2806,33 @@ export default function StudentPortal({ student, onLogout }) {
 
                         {/* REGISTRO DETALLADO SERIE POR SERIE */}
                         <div className="space-y-2 pt-2 border-t border-dark-700/60">
-                          <div className="flex items-center justify-between text-[11px] font-bold text-gray-300 px-1">
+                          <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-gray-300 px-1">
                             <span className="uppercase tracking-wider flex items-center gap-1.5 text-brand-light">
-                              <Dumbbell className="w-3.5 h-3.5" />
-                              Registro Serie por Serie
+                              <Dumbbell className="w-3.5 h-3.5 shrink-0" />
+                              <span>Registro Serie por Serie</span>
                             </span>
-                            <span className="text-[10px] text-gray-400 font-normal flex items-center gap-1">
+                            <span className="text-[10px] text-zinc-400 font-medium flex items-center gap-1 shrink-0">
                               {isReadOnly ? (
                                 <>
                                   <Lock className="w-3 h-3 text-gray-500" />
                                   <span>Solo lectura</span>
                                 </>
+                              ) : prevMark && prevMark.sets?.length > 0 && prevDateLabel ? (
+                                <>
+                                  <Clock className="w-3 h-3 text-zinc-400 shrink-0" />
+                                  <span>Última vez: {prevDateLabel}</span>
+                                </>
                               ) : (
-                                'Toca "Listo" al terminar cada serie'
+                                <span className="text-gray-400 font-normal">Toca "Listo" al terminar cada serie</span>
                               )}
                             </span>
                           </div>
 
                           {/* Header de columnas */}
-                          <div className="grid grid-cols-12 gap-2 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-gray-400 text-center">
-                            <div className="col-span-3 text-left pl-1">Serie</div>
+                          <div className="grid grid-cols-12 gap-1.5 sm:gap-2 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-gray-400 text-center">
+                            <div className="col-span-4 sm:col-span-3 text-left pl-1">Serie</div>
                             <div className="col-span-3">Peso (kg)</div>
-                            <div className="col-span-3">Reps</div>
+                            <div className="col-span-2 sm:col-span-3">Reps</div>
                             <div className="col-span-3">Estado</div>
                           </div>
 
@@ -2896,6 +2869,20 @@ export default function StudentPortal({ student, onLogout }) {
                               }
 
                               const prevSetMark = !isReadOnly ? (prevMark?.sets?.[sIdx] || null) : null;
+                              const prevHasDrops = Boolean(prevSetMark?.bajadas && prevSetMark.bajadas.length > 0);
+                              const prevWeightLabel = (prevSetMark && prevSetMark.weight !== null && prevSetMark.weight !== undefined)
+                                ? `${prevSetMark.weight}kg`
+                                : '- kg';
+                              const prevRepsLabel = (prevSetMark && prevSetMark.reps !== null && prevSetMark.reps !== undefined)
+                                ? String(prevSetMark.reps)
+                                : null;
+                              const prevLineText = prevSetMark
+                                ? (prevRepsLabel !== null ? `Ant: ${prevWeightLabel} × ${prevRepsLabel}` : `Ant: ${prevWeightLabel}`)
+                                : '';
+                              const prevDropsTooltip = prevHasDrops
+                                ? ` · Drops: ${prevSetMark.bajadas.map(b => `${b.peso !== null && b.peso !== undefined ? `${b.peso}kg` : '- kg'}${b.reps !== null && b.reps !== undefined ? `×${b.reps}` : ''}`).join(', ')}`
+                                : '';
+
                               const weightPlaceholder = isReadOnly
                                 ? '—'
                                 : (prevSetMark && prevSetMark.weight !== null && prevSetMark.weight !== undefined
@@ -2910,7 +2897,7 @@ export default function StudentPortal({ student, onLogout }) {
                               return (
                                 <div key={sIdx} className="space-y-1.5">
                                   <div
-                                    className={`grid grid-cols-12 gap-2 items-center p-2 rounded-xl border transition-all ${
+                                    className={`grid grid-cols-12 gap-1.5 sm:gap-2 items-center p-2 rounded-xl border transition-all ${
                                       isDone
                                         ? 'bg-emerald-950/30 border-emerald-500/40 shadow-sm'
                                         : isReadOnly
@@ -2918,21 +2905,34 @@ export default function StudentPortal({ student, onLogout }) {
                                           : 'bg-dark-900 border-dark-700/80 hover:border-dark-600'
                                     }`}
                                   >
-                                    {/* Columna 1: Número de Serie & Objetivo */}
-                                    <div className="col-span-3 flex items-center gap-1.5 pl-0.5">
-                                      <span className={`w-6 h-6 rounded-lg flex items-center justify-center text-xs font-black shrink-0 ${
-                                        isDone 
-                                          ? 'bg-emerald-500 text-white shadow-sm' 
-                                          : 'bg-dark-800 text-gray-300 border border-dark-700'
-                                      }`}>
-                                        {sIdx + 1}
-                                      </span>
-                                      <div className="leading-tight min-w-0">
-                                        <span className="text-[11px] font-bold text-white block">Serie {sIdx + 1}</span>
-                                        <span className="text-[9px] text-gray-500 block truncate" title={`Obj: ${item.repeticiones} reps @ ${item.peso_sugerido || '-'} kg`}>
-                                          Obj: {item.repeticiones}r
+                                    {/* Columna 1: Número de Serie, Objetivo y Marca Anterior */}
+                                    <div className="col-span-4 sm:col-span-3 flex flex-col gap-0.5 pl-0.5 min-w-0">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className={`w-5 h-5 sm:w-6 sm:h-6 rounded-lg flex items-center justify-center text-[11px] sm:text-xs font-black shrink-0 ${
+                                          isDone 
+                                            ? 'bg-emerald-500 text-white shadow-sm' 
+                                            : 'bg-dark-800 text-gray-300 border border-dark-700'
+                                        }`}>
+                                          {sIdx + 1}
                                         </span>
+                                        <div className="leading-tight min-w-0">
+                                          <span className="text-[11px] font-bold text-white block truncate">Serie {sIdx + 1}</span>
+                                          <span className="text-[9px] text-gray-500 block truncate" title={`Obj: ${item.repeticiones} reps @ ${item.peso_sugerido || '-'} kg`}>
+                                            Obj: {item.repeticiones}r
+                                          </span>
+                                        </div>
                                       </div>
+                                      {prevSetMark && (
+                                        <span
+                                          className="text-[11px] text-zinc-400 leading-tight whitespace-nowrap truncate"
+                                          title={`${prevLineText}${prevDropsTooltip}`}
+                                        >
+                                          {prevLineText}
+                                          {prevHasDrops && (
+                                            <span className="text-orange-400/90 ml-1">(+drop)</span>
+                                          )}
+                                        </span>
+                                      )}
                                     </div>
 
                                     {/* Columna 2: Input Peso Real (kg) */}
@@ -2946,12 +2946,12 @@ export default function StudentPortal({ student, onLogout }) {
                                         value={setPeso}
                                         onChange={(e) => updateExerciseLogField(`${exKey}_set_${sIdx}_peso`, e.target.value.replace(/[^0-9.,]/g, ''))}
                                         placeholder={weightPlaceholder}
-                                        className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-65 disabled:bg-dark-950/60 disabled:border-dark-800 disabled:text-gray-200 disabled:cursor-not-allowed transition-colors min-h-[38px]"
+                                        className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-1.5 sm:px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-65 disabled:bg-dark-950/60 disabled:border-dark-800 disabled:text-gray-200 disabled:cursor-not-allowed transition-colors min-h-[38px]"
                                       />
                                     </div>
 
                                     {/* Columna 3: Input Reps Reales */}
-                                    <div className="col-span-3">
+                                    <div className="col-span-2 sm:col-span-3">
                                       <input
                                         type="text"
                                         inputMode="numeric"
@@ -2961,7 +2961,7 @@ export default function StudentPortal({ student, onLogout }) {
                                         value={setReps}
                                         onChange={(e) => updateExerciseLogField(`${exKey}_set_${sIdx}_reps`, e.target.value.replace(/[^0-9]/g, ''))}
                                         placeholder={repsPlaceholder}
-                                        className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-65 disabled:bg-dark-950/60 disabled:border-dark-800 disabled:text-gray-200 disabled:cursor-not-allowed transition-colors min-h-[38px]"
+                                        className="w-full bg-dark-950 border border-dark-700 focus:border-brand rounded-lg px-1 sm:px-2 py-1.5 text-xs text-white text-center font-bold placeholder-gray-500 focus:outline-none disabled:opacity-65 disabled:bg-dark-950/60 disabled:border-dark-800 disabled:text-gray-200 disabled:cursor-not-allowed transition-colors min-h-[38px]"
                                       />
                                     </div>
 
